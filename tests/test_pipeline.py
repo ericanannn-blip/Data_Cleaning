@@ -23,11 +23,13 @@ from pypdf import PdfWriter
 
 from backend.config import Settings
 from backend.extraction import extract
+from backend.inspection import inspect_file
 from backend.jobs import Worker
 from backend.main import create_app
 from backend.manage import backup, import_sources, verify
 from backend.schemas import infer_schemas
 from backend.storage import Storage
+from backend.topic_classification import classify_records
 
 
 class PipelineTests(unittest.TestCase):
@@ -45,10 +47,10 @@ class PipelineTests(unittest.TestCase):
                                 headers={"content-type": "application/octet-stream"}).json()
         return body["files"][0]
 
-    def read(self, data):
+    def read(self, data, **options):
         path = self.root / "source.dat"
         path.write_bytes(data)
-        return extract(path, self.options)
+        return extract(path, {**self.options, **options})
 
     def test_more_than_thousand_files_have_paginated_complete_results(self):
         response = self.client.post("/files", files=[("files", (f"{i}.dat", b"a,b\n1,2\n")) for i in range(1005)])
@@ -124,6 +126,15 @@ class PipelineTests(unittest.TestCase):
         second = infer_schemas([{"temperature": 20}, {"temperature": 22}], "tabular", {}, [])
         self.assertEqual(first["schema_fingerprint"], second["schema_fingerprint"])
 
+    def test_semantic_roles_need_observed_values_of_the_proposed_type(self):
+        result = infer_schemas([
+            {"empty": None, "status": "2026-12-01", "date": "2026-12-01", "measure": 22},
+            {"empty": "", "status": "pending", "date": None, "measure": None},
+        ], "tabular", {}, [])
+        roles = result["candidates"][2]["json_schema"]["x-field-roles"]
+        self.assertEqual({name: entry["role"] for name, entry in roles.items()},
+                         {"date": "time", "empty": "dimension", "measure": "measure", "status": "dimension"})
+
     def test_large_table_samples_tail_schema_drift_without_full_read(self):
         content = b"id,value\n" + b"1,2\n" * 100000 + b"2,not_numeric\n" * 100
         result = self.read(content)
@@ -131,6 +142,46 @@ class PipelineTests(unittest.TestCase):
         self.assertLessEqual(result["sampling"]["bytes_read"], self.settings.inspection_bytes)
         self.assertLessEqual(result["sampling"]["records_sampled"], self.settings.sample_rows)
         self.assertIn("string", result["schema"]["candidates"][1]["json_schema"]["properties"]["value"]["type"])
+
+    def test_table_windows_omit_partial_rows_and_preserve_source_columns(self):
+        result = self.read(b"id,value\n" + b"1,123456\n" * 100, bytes=64)
+        self.assertEqual(result["schema"]["profiles"]["value"]["sample_distinct_non_null"], 1)
+        self.assertTrue(all(row["value"] == "123456" for row in result["sample"]))
+
+        result = self.read(b"id,id,id_2,_extra_cells\n1,2,3,source,overflow\n4,5,6,other\n")
+        self.assertEqual(result["sample"][0], {"id": "1", "id_3": "2", "id_2": "3",
+                                              "_extra_cells": "source", "_extra_cells_2": ["overflow"]})
+
+    def test_upload_metadata_identifies_csv_and_tsv_without_relying_on_filename(self):
+        csv_record = self.upload(b'sensor,measurement\n001,"22,3"\n002,25\n', "measurements.dat")
+        tsv_record = self.upload("编号\t温度\n001\t22\n002\t25\n".encode("utf-16"))
+        self.assertEqual((csv_record["detected_type"], csv_record["mime_type"]), ("csv", "text/csv"))
+        self.assertEqual((tsv_record["detected_type"], tsv_record["mime_type"]), ("tsv", "text/tab-separated-values"))
+        self.assertEqual(self.upload(b"A sentence, with a comma.", "misleading.csv")["detected_type"], "text")
+
+        path = self.root / "bounded.dat"
+        prefix = "编号,温度\n001,22\n002,25\n003,"
+        path.write_bytes((prefix + "待核实\n").encode())
+        record = inspect_file(path, len(prefix.encode()) + 1)
+        self.assertEqual((record["detected_type"], record["encoding"]), ("csv", "utf-8"))
+
+    def test_json_sampling_respects_byte_limit_and_checks_complete_documents(self):
+        result = self.read(b'[{"id":1},{"overflow":"' + b'x' * 100 + b'"}]', bytes=64)
+        self.assertEqual(result["status"], "sampled")
+        self.assertEqual(result["sample"], [{"id": 1}])
+        self.assertLessEqual(result["sampling"]["bytes_read"], 64)
+
+        result = self.read(b'[{"overflow":"' + b'x' * 100 + b'"}]', bytes=64)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(result["sample"], [])
+
+        result = self.read(b'[{"id":1},invalid]', rows=1)
+        self.assertEqual(result["status"], "corrupt")
+        self.assertEqual(result["schema"]["candidates"], [])
+
+        result = self.read(b'{"id":1}\n{"overflow":"' + b'x' * 100 + b'"}\n', bytes=64)
+        self.assertEqual(result["format"], "jsonl")
+        self.assertEqual(result["sample"], [{"id": 1}])
 
     def test_json_jsonl_xml_html_rtf_and_compressed_content(self):
         import gzip
@@ -190,6 +241,18 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result["format"], "pdf")
         self.assertEqual(result["status"], "sampled")
         self.assertIn("12345", result["sample"][0]["text"])
+
+    def test_local_topic_rules_exclude_hidden_markup_and_low_confidence_ocr(self):
+        html = b"<html><head><title>blockchain</title></head><body><p>College application</p>" \
+               b"<template>bitcoin</template><script>ethereum</script></body></html>"
+        classification = self.read(html)["classification"]
+        self.assertEqual([topic["code"] for topic in classification["topics"]], ["COLLEGE_APPLICATION"])
+        record = {"ocr_text": "machine learning and a neural network"}
+        self.assertEqual(classify_records("png", "media_asset", "needs_review",
+                                         {"ocr_mean_word_confidence": 59}, [record])["status"], "unsupported")
+        classification = classify_records("png", "media_asset", "sampled", {"ocr_mean_word_confidence": 92}, [record])
+        self.assertEqual(classification["topics"][0]["code"], "TECHNOLOGY_AI_ENGINEERING")
+        self.assertEqual(classification["input"]["extractor"], "image_ocr")
 
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("numpy", "pyarrow", "h5py")), "Install requirements-science.txt")
     def test_scientific_formats_with_isolated_readers(self):
@@ -260,6 +323,21 @@ class PipelineTests(unittest.TestCase):
             result = self.read(output.getvalue())
             self.assertEqual(result["format"], fmt)
             self.assertIn("Readable document text", result["sample"][0]["text"])
+
+    def test_workbook_preserves_duplicate_headers_and_sheet_labels(self):
+        import openpyxl
+        workbook = openpyxl.Workbook()
+        workbook.active.append(["id", "id", "id_2", "_sheet"])
+        for _ in range(6):
+            workbook.active.append([1, 2, 3, "source"])
+        output = io.BytesIO()
+        workbook.save(output)
+        workbook.close()
+
+        result = self.read(output.getvalue(), rows=6, pages=3)
+        self.assertEqual(result["sampling"]["records_sampled"], 6)
+        self.assertEqual(result["sample"][0], {"_sheet_2": "Sheet", "id": 1, "id_3": 2,
+                                              "id_2": 3, "_sheet": "source"})
 
     def test_corrupt_readers_and_opaque_data_do_not_claim_success(self):
         for data, expected in [(b"%PDF-1.4\n", "corrupt"), (b"\x89PNG\r\n\x1a\n", "corrupt"),

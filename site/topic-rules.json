@@ -1,0 +1,51 @@
+{
+  "version": "topic-rules-1.1.0",
+  "topics": {
+    "CRYPTO_BLOCKCHAIN": {
+      "strong": ["区块链", "區塊鏈", "以太坊", "比特币", "比特幣", "智能合约", "智能合約", "链上交易", "鏈上交易", "加密货币", "加密貨幣", "blockchain", "ethereum", "bitcoin", "smart contract", "smart contracts", "on-chain transaction", "cryptocurrency", "stablecoin"],
+      "support": ["数字钱包", "數字錢包", "代币", "代幣", "共识机制", "共識機制", "tokenomics", "crypto wallet", "gas fee", "defi"]
+    },
+    "HEALTH_WELLBEING": {
+      "strong": ["睡眠卫生", "睡眠衛生", "睡眠质量", "睡眠品質", "膳食营养", "膳食營養", "服药提醒", "服藥提醒", "用药剂量", "用藥劑量", "睡眠障碍", "睡眠障礙", "均衡饮食", "均衡飲食", "sleep hygiene", "sleep disorder", "medication dosage", "dietary nutrition", "balanced diet"],
+      "support": ["睡眠", "营养", "營養", "健康习惯", "健康習慣", "运动习惯", "運動習慣", "饮食", "飲食", "药物", "藥物", "sleep", "nutrition", "medication", "physical activity"]
+    },
+    "TECHNOLOGY_AI_ENGINEERING": {
+      "strong": ["人工智能", "机器学习", "機器學習", "大型语言模型", "大型語言模型", "软件开发", "軟體開發", "数据库迁移", "資料庫遷移", "软体开发", "机器人工程", "计算机网络", "電腦網路", "操作系统", "作業系統", "robot operating system", "machine learning", "artificial intelligence", "software engineering", "neural network", "neural networks", "database migration", "computer networking", "operating system", "version control"],
+      "support": ["编程", "程式設計", "服务器", "伺服器", "数据库", "資料庫", "算法", "演算法", "机器人", "機器人", "python", "javascript", "api", "docker", "linux", "compiler", "microcontroller"],
+      "suppress_when_strong_and_weak_only": ["STEM"]
+    },
+    "HUMANITIES_SOCIAL_SCIENCE": {
+      "strong": ["社会心理学", "社會心理學", "从众实验", "從眾實驗", "国际关系", "國際關係", "社会学", "社會學", "历史研究", "歷史研究", "地缘政治", "地緣政治", "工业革命", "工業革命", "文艺复兴", "文藝復興", "社会认同", "社會認同", "social psychology", "conformity experiment", "international relations", "geopolitics", "sociology", "world war ii", "industrial revolution", "social identity"],
+      "support": ["历史", "歷史", "文化", "政治", "地理", "心理学", "心理學", "社会行为", "社會行為", "culture", "history", "politics", "geography", "psychology"]
+    },
+    "COLLEGE_APPLICATION": {
+      "strong": ["大学申请", "大學申請", "大学招生", "大學招生", "大学录取", "大學錄取", "升学规划", "升學規劃", "申请文书", "申請文書", "留学申请", "留學申請", "college application", "college applications", "college admissions", "university admission", "university applications", "admissions essay", "common app", "ucas"],
+      "support": ["招生要求", "申请院校", "申請院校", "本科申请", "本科申請", "申请截止", "申請截止", "personal statement", "admission requirements", "application deadline"]
+    },
+    "STEM": {
+      "strong": ["三角函数", "三角函數", "二次函数", "二次函數", "微积分", "微積分", "线性代数", "線性代數", "概率分布", "機率分布", "化学反应", "化學反應", "牛顿定律", "牛頓定律", "细胞分裂", "細胞分裂", "光合作用", "电磁感应", "電磁感應", "化学方程式", "化學方程式", "二次方程", "勾股定理", "calculus", "trigonometry", "linear algebra", "quadratic equation", "probability distribution", "chemical reaction", "molar mass", "newton's law", "cell division", "photosynthesis", "kinetic energy", "periodic table", "pythagorean theorem", "electromagnetic induction"],
+      "support": ["数学", "數學", "物理", "化学", "化學", "生物", "方程", "导数", "導數", "实验", "實驗", "积分", "積分", "向量", "三角形", "斜率", "加速度", "mathematics", "physics", "chemistry", "biology", "equation", "derivative", "acceleration", "coefficient", "triangle", "integral", "molecule", "algebra", "frequency", "hypotenuse"]
+    },
+    "ORGANIZATION_ACTIVITIES": {
+      "strong": ["学生会", "學生會", "社团活动", "社團活動", "社团招新", "社團招新", "部长申请", "部長申請", "会议公告", "會議公告", "志愿活动", "志願活動", "student council", "club recruitment", "club event", "committee meeting", "volunteer event"],
+      "support": ["社团", "社團", "活动安排", "活動安排", "会议议程", "會議議程", "问卷", "問卷", "志愿者", "志願者", "club", "meeting agenda", "event schedule", "questionnaire", "volunteer"]
+    },
+    "LANGUAGE_LITERATURE": {
+      "strong": ["文学分析", "文學分析", "人物塑造", "修辞手法", "修辭手法", "语法练习", "語法練習", "托福写作", "托福寫作", "雅思口语", "雅思口語", "文学作品", "文學作品", "现在完成时", "現在完成式", "literary analysis", "rhetorical device", "grammar exercise", "toefl writing", "ielts speaking", "apa citation", "present perfect", "past tense", "rhyme scheme", "literary devices"],
+      "support": ["语法", "語法", "词汇", "詞彙", "文学", "文學", "口语练习", "口語練習", "诗歌", "詩歌", "grammar", "vocabulary", "literature", "poetry", "pronunciation", "citation"]
+    },
+    "BUSINESS_ECONOMICS": {
+      "strong": ["通货膨胀", "通貨膨脹", "财务报表", "財務報表", "股票市场", "股票市場", "商业计划", "商業計畫", "市场营销", "市場營銷", "宏观经济", "總體經濟", "供给与需求", "供給與需求", "interest rate", "inflation", "financial statement", "stock market", "business plan", "market research", "macroeconomics", "exchange rate", "supply and demand"],
+      "support": ["经济", "經濟", "会计", "會計", "股票", "利率", "传统金融", "傳統金融", "银行", "銀行", "资产负债", "資產負債", "economy", "accounting", "equity", "bank deposit", "cash flow"],
+      "suppress_when_strong_and_weak_only": ["CRYPTO_BLOCKCHAIN"]
+    },
+    "EDUCATION_TEACHING": {
+      "strong": ["教学设计", "教學設計", "课堂流程", "課堂流程", "课程设计", "課程設計", "教学评价", "教學評量", "教案", "教学目标", "教學目標", "lesson plan", "curriculum design", "instructional design", "classroom activities", "formative assessment", "teaching evaluation"],
+      "support": ["课堂", "課堂", "学习目标", "學習目標", "教学方法", "教學方法", "学情", "學情", "rubric", "learning objectives", "teaching method", "curriculum"]
+    },
+    "ARTS_MEDIA_ENTERTAINMENT": {
+      "strong": ["电影评论", "電影評論", "影视作品", "影視作品", "音乐创作", "音樂創作", "美术作品", "美術作品", "电子游戏", "電子遊戲", "游戏攻略", "遊戲攻略", "艺术展览", "藝術展覽", "film review", "music composition", "video game", "visual arts", "art exhibition", "game walkthrough"],
+      "support": ["电影", "電影", "影视", "影視", "音乐", "音樂", "美术", "美術", "游戏", "遊戲", "摄影", "攝影", "film", "music", "painting", "photography", "entertainment"]
+    }
+  }
+}

@@ -17,6 +17,7 @@ RUN --mount=type=secret,id=proxy_ca \
     else pip install --no-cache-dir -r requirements-lock.txt; fi
 COPY backend ./backend
 COPY dat-file-reader/dat_reader.py ./dat-file-reader/dat_reader.py
+COPY site/taxonomy.json site/topic-rules.json ./site/
 RUN chmod -R a=rX /app \
     && groupadd --gid 10001 app && useradd --uid 10001 --gid 10001 --no-create-home app \
     && mkdir -p /data && chown app:app /data

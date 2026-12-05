@@ -9,8 +9,14 @@ count = 0
 for fixture in fixtures:
     analysis = fixture["analysis"]
     assert analysis["evidence_scope"] == "file_content"
-    assert analysis["classification"]["topics"] == []
-    assert analysis["classification"]["tasks"] == []
+    classification = analysis["classification"]
+    assert classification["tasks"] == []
+    if classification["status"] == "classified":
+        codes = {entry["code"] for entry in classification["topics"]}
+        assert codes and "OTHER" not in codes
+        assert {entry["code"] for entry in classification["label_evidence"]} == codes
+    else:
+        assert classification["topics"] == []
     assert analysis["review"]["status"] == "pending"
     for candidate in analysis["schema"]["candidates"]:
         schema = candidate["json_schema"]

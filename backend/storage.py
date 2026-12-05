@@ -20,12 +20,31 @@ logger = logging.getLogger(__name__)
 FIELDS = ("id", "original_name", "extension", "file_size", "mime_type", "encoding",
           "magic_bytes", "printable_ratio", "sample_bytes", "detected_type", "confidence",
           "status", "created_at", "error_message", "sha256")
+TOPIC_STATUS = "COALESCE(json_extract(a.result, '$.classification.status'), 'pending')"
+TOPIC_ENTRIES = "json_extract(a.result, '$.classification.topics')"
+TOPIC_STATUS_FILTERS = {"pending": "pending", "unclassified": "insufficient_evidence", "unsupported": "unsupported"}
 
 
 def display_name(name: str | None) -> str:
     # This name is display metadata only, never a path component.
     name = (name or "unnamed").replace("\\", "/").rsplit("/", 1)[-1]
     return "".join(c for c in name if not unicodedata.category(c).startswith("C"))[:255] or "unnamed"
+
+
+def public_file(row: sqlite3.Row) -> dict:
+    record = dict(row)
+    if not record.get("mapped_name"):
+        record.pop("source_filename", None)
+        record.pop("mapped_name", None)
+    return record
+
+
+def public_summary(row: sqlite3.Row) -> dict:
+    record = public_file(row)
+    topics = json.loads(record.pop("topic_entries", None) or "[]")
+    if "topic_status" in record:
+        record["topic_codes"] = [topic["code"] for topic in topics] if record["topic_status"] == "classified" else []
+    return record
 
 
 class Storage:
@@ -73,6 +92,10 @@ class Storage:
                 );
                 CREATE INDEX IF NOT EXISTS files_created_at ON files(created_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS files_sha256 ON files(sha256);
+                CREATE TABLE IF NOT EXISTS file_names (
+                    file_id TEXT PRIMARY KEY REFERENCES files(id),
+                    source_filename TEXT NOT NULL, mapped_name TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS batches (
                     id TEXT PRIMARY KEY, created_at TEXT NOT NULL,
                     state TEXT NOT NULL DEFAULT 'open'
@@ -124,16 +147,21 @@ class Storage:
 
     def batch_results(self, batch_id: str, limit: int = 200, after: int = 0) -> dict:
         with self.connect() as connection:
-            rows = connection.execute("""SELECT sequence, file_id, rejection FROM batch_items
-                WHERE batch_id = ? AND sequence > ? ORDER BY sequence LIMIT ?""",
+            connection.execute("BEGIN")
+            rows = connection.execute("""SELECT f.*, n.source_filename, n.mapped_name, b.sequence, b.rejection
+                FROM batch_items b LEFT JOIN files f ON f.id=b.file_id LEFT JOIN file_names n ON n.file_id=f.id
+                WHERE b.batch_id = ? AND b.sequence > ? ORDER BY b.sequence LIMIT ?""",
                 (batch_id, after, limit + 1)).fetchall()
             totals = connection.execute("""SELECT COUNT(file_id) succeeded,
                 COUNT(*) - COUNT(file_id) failed FROM batch_items WHERE batch_id = ?""", (batch_id,)).fetchone()
             batch = connection.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
             files = []
             for row in rows[:limit]:
-                record = (dict(connection.execute("SELECT * FROM files WHERE id = ?", (row["file_id"],)).fetchone())
-                          if row["file_id"] else json.loads(row["rejection"]))
+                if row["id"]:
+                    record = public_file(row)
+                    del record["sequence"], record["rejection"]
+                else:
+                    record = json.loads(row["rejection"])
                 files.append(record)
         return {"batch_id": batch_id, "state": batch["state"], "files": files,
                 **dict(totals), "results_truncated": len(rows) > limit,
@@ -145,24 +173,55 @@ class Storage:
                 connection.execute("INSERT INTO batch_items(batch_id, file_id, rejection) VALUES (?, ?, ?)",
                                    (batch_id, record["id"], None if record["id"] else json.dumps(record)))
 
-    def list_files(self, limit: int, offset: int) -> dict:
+    def list_files(self, limit: int, offset: int, *, query: str | None = None,
+                   detected_type: str | None = None, fingerprint: str | None = None,
+                   policy_key: str | None = None, topic: str | None = None) -> dict:
+        clauses, args = [], []
+        table = "files f LEFT JOIN file_names n ON n.file_id=f.id"
+        fields = "f.*, n.source_filename, n.mapped_name"
+        if policy_key is not None or fingerprint or topic:
+            table += " LEFT JOIN analyses a ON a.sha256=f.sha256 AND a.policy_key=?"
+            fields += f", {TOPIC_STATUS} topic_status, {TOPIC_ENTRIES} topic_entries"
+            args.append(policy_key)
+        if fingerprint:
+            clauses.append("json_extract(a.result, '$.schema.schema_fingerprint')=?")
+            args.append(fingerprint)
+        if topic in TOPIC_STATUS_FILTERS:
+            clauses.append(f"{TOPIC_STATUS}=?")
+            args.append(TOPIC_STATUS_FILTERS[topic])
+        elif topic:
+            clauses.append(f"{TOPIC_STATUS}='classified' AND EXISTS (SELECT 1 FROM json_each({TOPIC_ENTRIES})"
+                           " WHERE json_extract(value, '$.code')=?)")
+            args.append(topic)
+        if detected_type:
+            clauses.append("f.detected_type=?")
+            args.append(detected_type)
+        if query:
+            clauses.append("(instr(casefold(f.original_name), ?) OR instr(casefold(n.source_filename), ?))")
+            args.extend([query.casefold()] * 2)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
         with self.connect() as connection:
+            if query:
+                connection.create_function("casefold", 1, lambda value: (value or "").casefold(), deterministic=True)
+            connection.execute("BEGIN")
             records = connection.execute(
-                "SELECT * FROM files ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", (limit, offset)
+                f"""SELECT {fields} FROM {table}{where}
+                ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?""", (*args, limit, offset)
             ).fetchall()
-            totals = connection.execute("""
+            totals = connection.execute(f"""
                 SELECT COUNT(*) AS total,
-                       COALESCE(SUM(confidence = 'signature'), 0) AS signatures,
-                       COALESCE(SUM(confidence != 'signature'), 0) AS review
-                FROM files
-            """).fetchone()
-        return {"files": [dict(row) for row in records], "total": totals["total"],
+                       COALESCE(SUM(f.confidence = 'signature'), 0) AS signatures,
+                       COALESCE(SUM(f.confidence != 'signature'), 0) AS review
+                FROM {table}{where}
+            """, args).fetchone()
+        return {"files": [public_summary(row) for row in records], "total": totals["total"],
                 "summary": dict(totals), "limit": limit, "offset": offset}
 
     def get_file(self, file_id: str):
         with self.connect() as connection:
-            record = connection.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
-        return dict(record) if record else None
+            record = connection.execute("""SELECT f.*, n.source_filename, n.mapped_name
+                FROM files f LEFT JOIN file_names n ON n.file_id=f.id WHERE f.id = ?""", (file_id,)).fetchone()
+        return public_file(record) if record else None
 
     def ingest(self, upload, batch_id: str | None = None) -> dict:
         writer = UploadWriter(self, upload.filename, batch_id)
@@ -190,13 +249,20 @@ def fsync_directory(path: Path):
 class UploadWriter:
     """One current file on disk; no upload count or batch-sized in-memory list."""
 
-    def __init__(self, storage: Storage, filename: str, batch_id: str | None = None):
+    def __init__(self, storage: Storage, filename: str, batch_id: str | None = None, mapped_name: str | None = None):
         self.storage, self.batch_id = storage, batch_id
-        self.name, self.file_id = display_name(filename), str(uuid4())
+        self.source_filename = display_name(filename)
+        self.mapped_name = display_name(mapped_name) if mapped_name else None
+        self.name, self.file_id = self.mapped_name or self.source_filename, str(uuid4())
         self.temporary = storage.settings.upload_dir / f"{self.file_id}.part"
         self.target = storage.raw_path(self.file_id)
-        self.output = self.temporary.open("xb")
+        self.output = None
         self.size, self.digest, self.error = 0, hashlib.sha256(), None
+        try:
+            self.output = self.temporary.open("xb")
+        except OSError:
+            logger.exception("Failed to open temporary upload %s", self.file_id)
+            self.error = "Storage write failed. Check available disk space."
 
     def write(self, chunk: bytes):
         if self.error:
@@ -248,6 +314,10 @@ class UploadWriter:
                     f"INSERT INTO files ({', '.join(FIELDS)}) VALUES ({', '.join('?' for _ in FIELDS)})",
                     tuple(record[field] for field in FIELDS),
                 )
+                if self.mapped_name:
+                    connection.execute("INSERT INTO file_names VALUES (?, ?, ?)",
+                                       (self.file_id, self.source_filename, self.mapped_name))
+                    record.update(source_filename=self.source_filename, mapped_name=self.mapped_name)
                 connection.execute("INSERT INTO jobs(file_id) VALUES (?)", (self.file_id,))
                 if self.batch_id:
                     connection.execute("INSERT INTO batch_items(batch_id, file_id) VALUES (?, ?)",
@@ -273,6 +343,13 @@ class UploadWriter:
             self.abort()
 
     def abort(self):
-        if not self.output.closed:
-            self.output.close()
-        self.temporary.unlink(missing_ok=True)
+        if self.output is not None:
+            try:
+                if not self.output.closed:
+                    self.output.close()
+            except OSError:
+                logger.exception("Failed to close temporary upload %s", self.file_id)
+            try:
+                self.temporary.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Failed to remove temporary upload %s", self.file_id)

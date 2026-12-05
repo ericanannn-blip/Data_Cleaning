@@ -75,6 +75,7 @@ def infer_schemas(records: list[dict], family: str, sampling: dict, warnings: li
         interpreted = [analytical_type(v) for v in values]
         nulls = sum(kind == "null" for kind, _ in interpreted)
         formats = {fmt for _, fmt in interpreted if fmt}
+        all_dates = bool(formats) and all(kind == "null" or fmt for kind, fmt in interpreted)
         name = normalized_name(column)
         base, suffix = name, 2
         while name in used_names:
@@ -84,16 +85,16 @@ def infer_schemas(records: list[dict], family: str, sampling: dict, warnings: li
         types = [kind for kind, _ in interpreted]
         tidy[name] = {"type": type_union(types), "x-source-column": column,
                       "x-transform": "proposed; originals and sample values are unchanged"}
-        if len(formats) == 1 and all(kind == "null" or fmt for kind, fmt in interpreted):
+        if all_dates and len(formats) == 1:
             tidy[name]["format"] = next(iter(formats))
         usable = [v for v, (kind, _) in zip(values, interpreted) if kind != "null"]
         unique = len({json.dumps(v, sort_keys=True, ensure_ascii=False, default=str) for v in usable})
         key_hint = bool(re.search(r"(^|_)(id|uuid|key|编号|序号)($|_)", name))
         if key_hint:
             role = "identifier"
-        elif formats:
+        elif all_dates:
             role = "time"
-        elif set(types) <= {"integer", "number", "null"}:
+        elif usable and set(types) <= {"integer", "number", "null"}:
             role = "measure"
         elif family in {"document", "media_asset"} and "text" in name:
             role = "text"

@@ -7,14 +7,19 @@ const state = {
   busy: false,
   loading: false,
   limits: null,
+  configurationRequest: null,
+  apiToken: "",
   detailToken: 0,
+  disposeDetailPreview: null,
   recordsRequest: 0,
+  recordsFilter: null,
   selectedRule: null,
   detailReturnFocus: null,
   uploadReturnFocus: null,
   nameMap: /* @__PURE__ */ Object.create(null),
   pauseRequested: false,
   progress: /* @__PURE__ */ new Map(),
+  transferred: 0,
   active: /* @__PURE__ */ new Map(),
   transferTotal: 0,
   queueOccurrence: /* @__PURE__ */ new WeakMap(),
@@ -23,6 +28,7 @@ const state = {
   schemaGroup: null,
   schemaFiles: [],
   schemaFilesTotal: 0,
+  schemaFileId: null,
   schemaGroupsRequest: 0,
   schemaFilesRequest: 0,
   schemaDetailRequest: 0,
@@ -40,35 +46,42 @@ const formatDate = (value) => new Date(value).toLocaleString(void 0, {
   hour: "2-digit",
   minute: "2-digit"
 });
+const applicationUrl = (path) => new URL(path.replace(/^\//, ""), document.baseURI).href;
 function element(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== void 0) node.textContent = text;
   return node;
 }
-function message(text, error = false) {
-  $("page-message").textContent = text;
-  $("page-message").className = `notice${error ? " error" : ""}${text ? "" : " hidden"}`;
+function notice(id, text, error = false) {
+  $(id).textContent = text;
+  $(id).className = `notice${error ? " error" : ""}${text ? "" : " hidden"}`;
+}
+function uploadMessage(text, error = false) {
+  notice("page-message", text, error);
+  notice("upload-feedback", text, error);
 }
 function connection(online) {
   $("connection").className = `connection ${online ? "online" : "offline"}`;
   $("connection-label").textContent = online ? "已连接" : "连接中断";
 }
-async function api(path, options = {}) {
+function responseError(status, body) {
+  const text = status === 401 || status === 403
+    ? state.limits?.authentication_required ? "访问令牌缺失或无效，请更新后重试。" : "访问权限已失效，请重新打开站点。"
+    : typeof body?.detail === "string" ? body.detail : "请求未完成，请重试。";
+  return Object.assign(new Error(text), { status });
+}
+async function request(path, options = {}) {
+  const { timeout = 90000, ...init } = options;
   try {
-    const response = await fetch(path, {
-      ...options,
-      headers: { ...options.headers, ...authHeaders() },
-      signal: AbortSignal.timeout(options.timeout || 9e4)
+    const response = await fetch(applicationUrl(path), {
+      ...init,
+      headers: { ...authHeaders(), ...init.headers },
+      signal: init.signal || AbortSignal.timeout(timeout)
     });
-    const body = await response.json();
-    if (!response.ok) {
-      const failure = new Error(typeof body.detail === "string" ? body.detail : "请求未完成，请重试。");
-      failure.status = response.status;
-      throw failure;
-    }
+    if (!response.ok) throw responseError(response.status, await response.json().catch(() => null));
     connection(true);
-    return body;
+    return response;
   } catch (error) {
     if (error instanceof TypeError || error.name === "TimeoutError") {
       connection(false);
@@ -79,15 +92,20 @@ async function api(path, options = {}) {
     throw error;
   }
 }
+async function api(path, options) {
+  const response = await request(path, options);
+  return response.json().catch(() => { throw new Error("服务器返回了无法读取的响应，请重新打开站点后重试。"); });
+}
 function authHeaders() {
-  const token = $("api-token").value;
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  return state.apiToken ? { Authorization: `Bearer ${state.apiToken}` } : {};
 }
 function queueError(file) {
   return state.limits?.max_file_bytes && file.size > state.limits.max_file_bytes ? `超过单文件 ${formatBytes(state.limits.max_file_bytes)} 上限` : null;
 }
 function safeFileName(name) {
-  return String(name || "unnamed.dat").replace(/[\\/]/g, "/").split("/").pop().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 255) || "unnamed.dat";
+  const basename = String(name || "").replace(/\\/g, "/").split("/").pop();
+  const cleaned = basename.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\p{Surrogate}/gu, "\ufffd");
+  return [...cleaned].slice(0, 255).join("") || "unnamed.dat";
 }
 function mappedName(file) {
   return Object.hasOwn(state.nameMap, file.name) ? safeFileName(state.nameMap[file.name]) : null;
@@ -120,23 +138,23 @@ function renderQueue() {
   const valid = state.queue.filter((f) => !queueError(f));
   if (!state.busy) $("compact-upload-status").textContent = state.queue.length ? `${state.queue.length} 个文件待上传 / 续传` : "没有待上传文件";
   $("selection-count").textContent = `已选 ${state.queue.length} 个 · ${formatBytes(valid.reduce((n, f) => n + f.size, 0))}`;
-  $("upload-button").disabled = state.busy || !state.limits || !valid.length;
+  $("upload-button").disabled = state.busy || !state.limits || !valid.length || (state.limits.authentication_required && !state.apiToken);
   $("upload-button").textContent = state.busy ? "上传中…" : "上传 / 继续 →";
-  for (const id of ["clear-selection", "file-input", "directory-input", "mapping-input"]) $(id).disabled = state.busy;
+  for (const id of ["clear-selection", "file-input", "directory-input", "mapping-input", "api-token"]) $(id).disabled = state.busy;
   for (const id of ["pause-upload", "pause-upload-compact"]) {
     $(id).disabled = !state.busy || state.pauseRequested;
     $(id).classList.toggle("hidden", !state.busy || !state.limits?.resumable_uploads);
   }
   $("shared-intake").classList.toggle("hidden", !state.busy && !state.queue.length);
-  $("upload-hint").textContent = state.busy ? "可暂停；当前分块完成后保存进度。" : "目录仅加入 DAT；原件保持不变。";
+  $("upload-hint").textContent = state.busy && state.limits?.resumable_uploads ? "可暂停；当前分块完成后保存进度。" : "目录仅加入 DAT；原件保持不变。";
 }
 function addFiles(files, directory = false) {
-  if (state.busy || !state.limits) return;
+  if (state.busy) return;
   const incoming = Array.from(files).filter((f) => !directory || /\.dat$/i.test(f.name));
   const occurrences = /* @__PURE__ */ new Map();
   for (const file of state.queue) {
     const key = JSON.stringify([file.webkitRelativePath || file.name, file.size, file.lastModified]);
-    occurrences.set(key, (occurrences.get(key) || 0) + 1);
+    occurrences.set(key, Math.max(occurrences.get(key) || 0, (state.queueOccurrence.get(file) || 0) + 1));
   }
   for (const file of incoming) {
     const key = JSON.stringify([file.webkitRelativePath || file.name, file.size, file.lastModified]);
@@ -145,7 +163,7 @@ function addFiles(files, directory = false) {
     state.queue.push(file);
   }
   const ignored = files.length - incoming.length;
-  message(directory ? `目录中加入 ${incoming.length} 个 .dat 文件，跳过 ${ignored} 个其他文件。其他格式可用“选择文件”单独添加。` : "");
+  uploadMessage(directory ? `目录中加入 ${incoming.length} 个 .dat 文件，跳过 ${ignored} 个其他文件。其他格式可用“选择文件”单独添加。` : "");
   renderQueue();
 }
 async function importMapping(file) {
@@ -159,17 +177,25 @@ async function importMapping(file) {
   renderQueue();
 }
 function renderErrors(errors) {
-  $("error-list").replaceChildren();
-  for (const failure of errors) $("error-list").append(element("li", "", `${failure.original_name}: ${failure.error_message}`));
+  const visible = errors.slice(0, 100);
+  for (const id of ["error-list", "upload-error-list"]) {
+    $(id).replaceChildren(...visible.map(({ original_name, error_message }) => element("li", "", `${original_name}：${error_message}`)));
+    if (visible.length < errors.length) $(id).append(element("li", "", `另有 ${errors.length - visible.length} 个文件需处理。`));
+  }
+  $("upload-error-list").classList.toggle("hidden", !errors.length);
   $("batch-errors").classList.toggle("hidden", !errors.length);
 }
 function updateProgress() {
-  const bytes = [...state.progress.values()].reduce((n, v) => n + v, 0);
+  const bytes = state.transferred;
   const percent = state.transferTotal ? Math.min(100, Math.round(bytes / state.transferTotal * 100)) : 0;
   $("progress-bar").value = percent;
   $("progress-label").textContent = `${state.pauseRequested ? "正在暂停" : "上传中"} · ${percent}% · ${formatBytes(bytes)} / ${formatBytes(state.transferTotal)}`;
   $("compact-upload-status").textContent = state.busy ? `${state.pauseRequested ? "正在暂停" : "上传中"} ${percent}% · ${state.active.size} 个文件处理中` : state.queue.length ? `${state.queue.length} 个文件待上传 / 续传` : "没有待上传文件";
   $("active-uploads").replaceChildren(...[...state.active].map(([file, status]) => element("li", "", `${file.name} · ${status}`)));
+}
+function setProgress(file, bytes) {
+  state.transferred += bytes - (state.progress.get(file) || 0);
+  state.progress.set(file, bytes);
 }
 async function digest(blob) {
   const value = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
@@ -227,7 +253,7 @@ async function uploadChunked(file, batchId) {
       saveSession(key, null);
     }
   }
-  if (!session || session.state === "aborted") {
+  if (!session || ["aborted", "aborting"].includes(session.state)) {
     session = await api("/uploads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ filename: safeFileName(file.name), size: file.size, mapped_name: mappedName(file), batch_id: batchId }) });
     saveSession(key, session.upload_id);
   }
@@ -258,7 +284,7 @@ async function uploadChunked(file, batchId) {
       });
     }
     acknowledged += blob.size;
-    state.progress.set(file, acknowledged);
+    setProgress(file, acknowledged);
     updateProgress();
   }
   if (state.pauseRequested) return null;
@@ -269,90 +295,85 @@ async function uploadChunked(file, batchId) {
   saveSession(key, null);
   return body.files[0];
 }
-function sendBatch(files) {
-  return (async () => {
-    const created = await api("/batches", { method: "POST" }), all = [];
-    for (const file of files) {
-      const body = await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open("POST", `/files?batch_id=${encodeURIComponent(created.batch_id)}&filename=${encodeURIComponent(file.name)}`);
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-        Object.entries(authHeaders()).forEach(([k, v]) => xhr.setRequestHeader(k, v));
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            state.progress.set(file, e.loaded);
-            updateProgress();
-          }
-        };
-        xhr.onload = () => {
-          try {
-            const body2 = JSON.parse(xhr.responseText);
-            xhr.status >= 200 && xhr.status < 300 ? resolve(body2) : reject(new Error(body2.detail || "上传失败"));
-          } catch {
-            reject(new Error("服务器响应异常"));
-          }
-        };
-        xhr.onerror = () => reject(new Error("连接中断，请刷新记录后重试。"));
-        xhr.send(file);
-      });
-      all.push(...body.files);
-    }
-    return { files: all };
-  })();
+function uploadRaw(file, batchId) {
+  const params = new URLSearchParams({ batch_id: batchId, filename: file.name, include_batch: "false" });
+  const name = mappedName(file);
+  if (name) params.set("mapped_name", name);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", applicationUrl(`/files?${params}`));
+    xhr.responseType = "json";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    Object.entries(authHeaders()).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        setProgress(file, event.loaded);
+        updateProgress();
+      }
+    };
+    xhr.onload = () => {
+      const record = xhr.response?.uploaded_file;
+      if (xhr.status < 200 || xhr.status >= 300) return reject(responseError(xhr.status, xhr.response));
+      if (!record?.id) return reject(new Error(record?.error_message || "未能确认保存结果。请先刷新文件列表。"));
+      setProgress(file, file.size);
+      resolve(record);
+    };
+    xhr.onerror = () => reject(new Error("连接中断，请刷新记录后重试。"));
+    xhr.send(file);
+  });
 }
 async function upload() {
   if (state.busy || !state.limits) return;
   const valid = state.queue.filter((f) => !queueError(f));
   if (!valid.length) return;
   const errors = state.queue.filter(queueError).map((f) => ({ original_name: f.name, error_message: queueError(f) })), saved = /* @__PURE__ */ new Set();
+  const resumable = state.limits.resumable_uploads;
   state.busy = true;
   state.pauseRequested = false;
   state.progress = /* @__PURE__ */ new Map();
+  state.transferred = 0;
   state.active = /* @__PURE__ */ new Map();
   state.transferTotal = valid.reduce((n, f) => n + f.size, 0);
   renderQueue();
   renderErrors([]);
-  message("");
+  uploadMessage("");
   $("upload-progress").classList.remove("hidden");
   updateProgress();
   try {
-    if (state.limits.resumable_uploads) {
-      const created = await api("/batches", { method: "POST" });
-      let next = 0;
-      await Promise.all(Array.from({ length: Math.min(2, valid.length) }, async () => {
-        while (next < valid.length && !state.pauseRequested) {
-          const file = valid[next++];
-          state.active.set(file, "准备上传");
+    const created = await api("/batches", { method: "POST" });
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(resumable ? 2 : 1, valid.length) }, async () => {
+      while (next < valid.length && !state.pauseRequested) {
+        const file = valid[next++];
+        state.active.set(file, "准备上传");
+        updateProgress();
+        try {
+          const record = await (resumable ? uploadChunked(file, created.batch_id) : uploadRaw(file, created.batch_id));
+          if (record) saved.add(file);
+        } catch (error) {
+          errors.push({ original_name: file.name, error_message: error.message });
+        } finally {
+          state.active.delete(file);
           updateProgress();
-          try {
-            const record = await uploadChunked(file, created.batch_id);
-            if (record) saved.add(file);
-          } catch (error) {
-            errors.push({ original_name: file.name, error_message: error.message });
-          } finally {
-            state.active.delete(file);
-            updateProgress();
-          }
         }
-      }));
-    } else {
-      const body = await sendBatch(valid);
-      body.files.forEach((record, index) => record.id ? saved.add(valid[index]) : errors.push({ original_name: valid[index].name, error_message: record.error_message || "上传失败" }));
-    }
+      }
+    }));
+    uploadMessage(`已保存 ${saved.size} 个文件。${state.pauseRequested ? "已暂停，点击“继续”可从已确认的分块恢复。" : ""}${errors.length ? ` ${errors.length} 个文件需处理，可保留队列重试。` : ""}`, !saved.size && !!errors.length);
+  } catch (error) {
+    uploadMessage(error.message, true);
+  } finally {
     state.queue = state.queue.filter((file) => !saved.has(file));
+    state.busy = false;
+    state.active.clear();
+    $("upload-progress").classList.add("hidden");
     renderErrors(errors);
-    message(`已保存 ${saved.size} 个文件。${state.pauseRequested ? "已暂停，点击“继续”可从已确认的分块恢复。" : ""}${errors.length ? ` ${errors.length} 个文件需处理，可保留队列重试。` : ""}`, !saved.size && !!errors.length);
+    updateProgress();
+    renderQueue();
+  }
+  if (saved.size) {
     await loadRecords();
     if (state.workspace === "structure") await loadSchemaGroups();
     if (state.workspace === "taxonomy") await loadTaxonomyFiles();
-  } catch (error) {
-    message(error.message, true);
-    renderErrors(errors);
-  } finally {
-    state.busy = false;
-    state.active.clear();
-    updateProgress();
-    renderQueue();
   }
 }
 function badge(file) {
@@ -373,10 +394,15 @@ function badge(file) {
   );
 }
 function fileFilter() {
-  return { query: $("search").value.trim(), type: $("type-filter").value || "all" };
+  return { query: $("search").value.trim(), type: $("type-filter").value || "all",
+    topic: state.limits?.topic_classification ? $("topic-filter").value || "all" : "all" };
+}
+const topicStatusLabels = { classified: "已生成主题，待复核", insufficient_evidence: "证据不足，尚未分类", unsupported: "尚无可分类正文", pending: "待分类" };
+function topicLabel(code) {
+  return state.limits?.topic_labels?.[code] || state.taxonomy?.topics?.[code]?.label_zh || code;
 }
 function supportsServerFileFilters() {
-  return state.limits?.resumable_uploads === true;
+  return state.limits?.server_file_filters === true || state.limits?.resumable_uploads === true;
 }
 function renderRecords() {
   const serverFilters = supportsServerFileFilters();
@@ -393,6 +419,13 @@ function renderRecords() {
     const label = element("span", "filename-text", file.original_name);
     label.title = file.original_name;
     name.append(label);
+    if (state.limits?.topic_classification) {
+      const topics = (file.topic_codes || []).map(topicLabel);
+      const text = topics.length ? topics.join("、") : topicStatusLabels[file.topic_status] || "待分类";
+      const topic = element("span", `file-topic${topics.length ? " classified" : ""}`, text);
+      topic.title = text;
+      name.append(topic);
+    }
     const detected = element("td");
     detected.append(badge(file));
     const status = element("td");
@@ -412,7 +445,7 @@ function renderRecords() {
   }
   $("table-wrapper").classList.toggle("hidden", !visible.length);
   $("empty-state").classList.toggle("hidden", !!visible.length);
-  const filtered = !!filter.query || filter.type !== "all";
+  const filtered = !!filter.query || filter.type !== "all" || filter.topic !== "all";
   $("empty-title").textContent = filtered ? (serverFilters ? "没有匹配的文件" : "已加载文件中无匹配") : "还没有文件";
   $("empty-copy").textContent = filtered ? (serverFilters ? "换一个名称或格式再试。" : "可加载更多文件，或更换名称和格式。") : "点击右上角“上传文件”开始。";
   $("showing-count").textContent = serverFilters ? `已显示 ${state.records.length} / ${state.total} 个${filtered ? "匹配文件" : "文件"}` : `已加载 ${state.records.length} / 全部 ${state.total}，当前筛选显示 ${visible.length}`;
@@ -420,15 +453,18 @@ function renderRecords() {
 }
 async function loadRecords(append = false) {
   const token = ++state.recordsRequest, filter = fileFilter(), serverFilters = supportsServerFileFilters();
+  const filterKey = serverFilters ? JSON.stringify(filter) : "local";
+  append = append && state.recordsFilter === filterKey;
   state.loading = true;
   $("refresh-button").disabled = true;
   $("load-more").disabled = true;
   $("list-error").classList.add("hidden");
   try {
-    const params = `limit=100&offset=${append ? state.records.length : 0}${serverFilters && filter.query ? `&q=${encodeURIComponent(filter.query)}` : ""}${serverFilters && filter.type !== "all" ? `&type=${encodeURIComponent(filter.type)}` : ""}`;
+    const params = `limit=100&offset=${append ? state.records.length : 0}${serverFilters && filter.query ? `&q=${encodeURIComponent(filter.query)}` : ""}${serverFilters && filter.type !== "all" ? `&type=${encodeURIComponent(filter.type)}` : ""}${filter.topic !== "all" ? `&topic=${encodeURIComponent(filter.topic)}` : ""}`;
     const data = await api(`/files?${params}`);
     if (token !== state.recordsRequest || (serverFilters && JSON.stringify(filter) !== JSON.stringify(fileFilter()))) return;
     state.records = append ? [...state.records, ...data.files] : data.files;
+    state.recordsFilter = filterKey;
     state.total = data.total;
     $("record-count").textContent = data.total;
     const select = $("type-filter");
@@ -462,6 +498,7 @@ function scheduleRecordSearch() {
   clearTimeout(searchTimer);
   if (!supportsServerFileFilters()) { renderRecords(); return; }
   ++state.recordsRequest;
+  $("load-more").disabled = true;
   searchTimer = setTimeout(() => loadRecords(), 250);
 }
 function applyRecordTypeFilter() {
@@ -475,22 +512,198 @@ function openUploadDialog(trigger = document.activeElement) {
     state.uploadReturnFocus = trigger;
     $("upload-dialog").showModal();
   }
+  if (!state.limits) loadConfiguration();
 }
 function closeUploadDialog() {
   $("upload-dialog").close();
 }
-function restoreFocus(target) {
+function restoreFocus(target, dialog) {
+  const active = document.activeElement;
+  if (dialog.open || (active && active !== document.body && active !== target && !dialog.contains(active))) return;
   if (target && target.isConnected !== false && typeof target.focus === "function") target.focus();
 }
+function downloadLink(label, path, fallbackName, feedback) {
+  const link = element("a", "button button-secondary", label);
+  link.href = applicationUrl(path);
+  link.setAttribute("download", "");
+  link.addEventListener("click", async (event) => {
+    if (!state.limits?.authentication_required) return;
+    event.preventDefault();
+    if (link.getAttribute("aria-busy") === "true") return;
+    link.setAttribute("aria-busy", "true");
+    feedback.textContent = "正在准备下载…";
+    try {
+      const response = await request(path, { timeout: 600000 });
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      const name = encodedName ? decodeURIComponent(encodedName) : disposition.match(/filename="([^"]+)"/i)?.[1] || fallbackName;
+      const url = URL.createObjectURL(await response.blob());
+      const temporary = element("a");
+      temporary.href = url;
+      temporary.download = safeFileName(name);
+      document.body.append(temporary);
+      temporary.click();
+      temporary.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      feedback.textContent = "";
+    } catch (error) {
+      feedback.textContent = `下载失败：${error.message}`;
+    } finally {
+      link.removeAttribute("aria-busy");
+    }
+  });
+  return link;
+}
+const previewImageTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
+const previewErrorMessages = {
+  410: "原件已无法读取。",
+  413: "此文件超过预览大小上限，可以下载原件。",
+  415: "此文件格式无法预览，可以下载原件。"
+};
+function originalPreview(path, file, isCurrent) {
+  const button = element("button", "button button-secondary", "预览原件");
+  button.id = "toggle-original-preview";
+  button.type = "button";
+  button.setAttribute("aria-controls", "original-preview");
+  button.setAttribute("aria-expanded", "false");
+  const panel = element("section", "original-preview");
+  panel.id = "original-preview";
+  panel.hidden = true;
+  panel.setAttribute("aria-label", "原件预览");
+  const status = element("p", "preview-status");
+  status.setAttribute("role", "status");
+  const content = element("div", "preview-content");
+  panel.append(status, content);
+
+  let controller = null;
+  let objectUrl = null;
+  function release() {
+    controller?.abort();
+    controller = null;
+    content.replaceChildren();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = null;
+  }
+  function showError(error) {
+    release();
+    status.textContent = previewErrorMessages[error.status] || `预览失败：${error.message}`;
+    if (error.status !== 413 && error.status !== 415) {
+      const retryButton = element("button", "text-button preview-retry", "重试预览");
+      retryButton.type = "button";
+      retryButton.addEventListener("click", () => {
+        button.focus();
+        load();
+      });
+      content.append(retryButton);
+    }
+  }
+  async function load() {
+    release();
+    const pending = new AbortController();
+    controller = pending;
+    status.textContent = "正在读取原件预览…";
+    const stillOpen = () => isCurrent() && controller === pending && !panel.hidden;
+    try {
+      const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
+      const response = await request(`${path}/preview`, { signal, redirect: "error" });
+      const kind = response.headers.get("X-Preview-Kind");
+      const mime = response.headers.get("X-Preview-Mime");
+      const truncated = response.headers.get("X-Preview-Truncated") === "1";
+      if (!((kind === "image" && previewImageTypes.has(mime)) || (kind === "pdf" && mime === "application/pdf") || (kind === "text" && mime === "text/plain"))) {
+        throw new Error("服务器未返回可预览的文件内容。");
+      }
+      if (!stillOpen()) return;
+      if (kind === "pdf" && navigator.pdfViewerEnabled === false) {
+        await response.body?.cancel();
+        if (stillOpen()) status.textContent = "此浏览器无法在页面中显示 PDF，可以下载原件。";
+        return;
+      }
+      const bytes = await response.arrayBuffer();
+      if (!stillOpen()) return;
+      status.textContent = truncated ? `仅展示原件开头的 ${formatBytes(bytes.byteLength)} 数据。` : "";
+      if (kind === "text") {
+        const encoding = response.headers.get("X-Preview-Encoding") || "utf-8";
+        const text = new TextDecoder(encoding).decode(bytes, { stream: truncated });
+        const pre = element("pre", "original-preview-text", text);
+        pre.tabIndex = 0;
+        pre.setAttribute("aria-label", "原件文本");
+        content.append(pre);
+        return;
+      }
+      objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      if (kind === "image") {
+        const image = element("img", "original-preview-image");
+        image.alt = `原件预览：${file.original_name}`;
+        image.addEventListener("error", () => {
+          if (stillOpen()) showError(new Error("无法显示图片，可以下载原件。"));
+        });
+        image.src = objectUrl;
+        content.append(image);
+      } else {
+        const frame = element("iframe", "original-preview-pdf");
+        frame.title = `PDF 原件预览：${file.original_name}`;
+        frame.src = objectUrl;
+        content.append(frame, element("p", "preview-status", "如果页面内未显示 PDF，可下载原件。"));
+      }
+    } catch (error) {
+      if (stillOpen()) showError(error);
+    }
+  }
+  function close() {
+    panel.hidden = true;
+    button.textContent = "预览原件";
+    button.setAttribute("aria-expanded", "false");
+    release();
+  }
+  button.addEventListener("click", () => {
+    if (!panel.hidden) {
+      close();
+      return;
+    }
+    panel.hidden = false;
+    button.textContent = "收起原件预览";
+    button.setAttribute("aria-expanded", "true");
+    return load();
+  });
+  return { button, panel, close };
+}
+function renderFileAnalysis(container, file, reading) {
+  container.replaceChildren();
+  const analysis = reading.analysis;
+  if (analysis) {
+    container.append(topicResult(analysis.classification));
+    const candidate = analysis.schema?.candidates?.[0];
+    if (candidate?.json_schema) {
+      const section = element("section", "inspector-section");
+      section.append(element("h3", "", "结构"), schemaTree(candidate.json_schema));
+      container.append(section);
+    }
+    if (analysis.evidence) container.append(element("p", "coverage-note", evidenceText(analysis.evidence)));
+    if (analysis.extraction_status === "unsupported") container.append(element("p", "metadata-notice", "仅识别元数据，正文尚未提取。"));
+    const rules = element("details", "schema-details");
+    rules.append(element("summary", "", "筛选标准与证据"), criteriaView(analysis.selection_criteria || candidate?.selection_criteria));
+    container.append(rules);
+  } else {
+    const failed = reading.job?.state === "failed";
+    container.append(element("p", "detail-notice", failed ? "正文分析失败，可重新分析。" : "正文分析尚未完成。"));
+  }
+  const advanced = element("details", "advanced-data");
+  advanced.append(element("summary", "", "高级：元数据与原始 JSON"), element("pre", "schema-json", JSON.stringify({ file, analysis: analysis || null }, null, 2)));
+  container.append(advanced);
+}
 async function showDetails(id, trigger = document.activeElement) {
+  state.disposeDetailPreview?.();
+  state.disposeDetailPreview = null;
   const token = ++state.detailToken;
   state.detailReturnFocus = trigger;
   $("detail-title").textContent = "文件详情";
   $("detail-body").replaceChildren(element("p", "dialog-message", "正在读取…"));
   if (!$("detail-dialog").open) $("detail-dialog").showModal();
+  const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
+  const path = `/files/${encodeURIComponent(id)}`;
   try {
-    const file = await api(`/files/${encodeURIComponent(id)}`);
-    if (token !== state.detailToken || !$("detail-dialog").open) return;
+    const file = await api(path);
+    if (!isCurrent()) return;
     $("detail-title").textContent = file.original_name;
     const target = $("detail-body");
     target.replaceChildren();
@@ -502,34 +715,44 @@ async function showDetails(id, trigger = document.activeElement) {
       summary.append(row);
     }
     const actions = element("div", "detail-actions");
-    for (const [label, suffix] of [["下载原件", "/download"], ["按格式下载", "/download?name=detected"], ["下载 Schema", "/schemas?download=1"]]) {
-      const link = element("a", "button button-secondary", label);
-      link.href = `/files/${encodeURIComponent(id)}${suffix}`;
-      link.setAttribute("download", "");
-      actions.append(link);
+    const feedback = element("p", "detail-notice");
+    feedback.setAttribute("role", "status");
+    const preview = state.limits?.original_preview ? originalPreview(path, file, isCurrent) : null;
+    if (preview) {
+      actions.append(preview.button);
+      state.disposeDetailPreview = preview.close;
     }
-    target.append(summary, actions);
-    const reading = await api(`/files/${encodeURIComponent(id)}/analysis`);
-    if (token !== state.detailToken || !$("detail-dialog").open) return;
-    const analysis = reading.analysis;
-    if (analysis) {
-      const labels = analysis.classification;
-      target.append(element("p", "detail-notice", labels?.topics?.length || labels?.tasks?.length ? "已有分类候选，待复核。" : "主题与任务：尚未分类。"));
-      const candidate = analysis.schema?.candidates?.[0];
-      if (candidate) {
-        const section = element("section", "inspector-section");
-        section.append(element("h3", "", "结构"), schemaTree(candidate.json_schema));
-        target.append(section);
+    for (const [label, suffix, fallback] of [["下载原件", "/download", file.original_name], ["按格式下载", "/download?name=detected", file.original_name], ["下载 Schema", "/schemas?download=1", `${id}.schema.json`]]) {
+      actions.append(downloadLink(label, path + suffix, fallback, feedback));
+    }
+    const analysisPanel = element("div");
+    analysisPanel.setAttribute("aria-live", "polite");
+    const refresh = element("button", "text-button", "刷新分析");
+    refresh.type = "button";
+    const reprocess = element("button", "text-button", "重新分析");
+    reprocess.type = "button";
+    const loadAnalysis = async (runAgain = false) => {
+      refresh.disabled = true;
+      reprocess.disabled = true;
+      analysisPanel.replaceChildren(element("p", "detail-notice", runAgain ? "正在重新分析…" : "正在读取分析…"));
+      try {
+        const reading = runAgain ? await api(`${path}/reprocess`, { method: "POST" }) : await api(`${path}/analysis`);
+        if (isCurrent()) renderFileAnalysis(analysisPanel, file, reading);
+      } catch (error) {
+        if (isCurrent()) analysisPanel.replaceChildren(element("p", "detail-notice", `分析读取失败：${error.message}`));
+      } finally {
+        refresh.disabled = false;
+        reprocess.disabled = false;
       }
-      target.append(element("p", "coverage-note", evidenceText(analysis.evidence)));
-      if (analysis.extraction_status === "unsupported") target.append(element("p", "metadata-notice", "仅识别元数据，正文尚未提取。"));
-      const rules = element("details", "schema-details");
-      rules.append(element("summary", "", "筛选标准与证据"), criteriaView(analysis.selection_criteria || candidate?.selection_criteria));
-      target.append(rules);
-    } else target.append(element("p", "detail-notice", "正文分析尚未完成。"));
-    const advanced = element("details", "advanced-data");
-    advanced.append(element("summary", "", "高级：元数据与原始 JSON"), element("pre", "schema-json", JSON.stringify({ file, analysis: analysis || null }, null, 2)));
-    target.append(advanced);
+    };
+    refresh.addEventListener("click", () => loadAnalysis());
+    reprocess.addEventListener("click", () => loadAnalysis(true));
+    actions.append(refresh);
+    if (state.limits?.reprocess) actions.append(reprocess);
+    target.append(summary, actions, feedback);
+    if (preview) target.append(preview.panel);
+    target.append(analysisPanel);
+    await loadAnalysis();
   } catch (error) {
     if (token === state.detailToken && $("detail-dialog").open) $("detail-body").replaceChildren(element("p", "dialog-message", error.message));
   }
@@ -581,18 +804,19 @@ function wireWorkspaceTabs() {
   }
 }
 function groupKey(group) {
-  return group.schema_fingerprint || `format:${group.detected_type}`;
+  return JSON.stringify([group.detected_type, group.schema_fingerprint || null]);
 }
 function renderSchemaGroups() {
-  const query = $("schema-group-search").value.toLocaleLowerCase();
-  const groups = state.schemaGroups.filter((group) => `${group.detected_type} ${group.schema_fingerprint || ""}`.toLocaleLowerCase().includes(query));
+  const query = $("schema-group-search").value.trim().toLocaleLowerCase();
+  const groups = state.schemaGroups.filter((group) => `${group.detected_types?.join(" ") || group.detected_type} ${group.schema_fingerprint || ""}`.toLocaleLowerCase().includes(query));
   $("schema-group-list").replaceChildren();
   for (const group of groups) {
     const button = element("button", "schema-group");
     button.type = "button";
+    button.dataset.groupKey = groupKey(group);
     const selected = state.schemaGroup && groupKey(group) === groupKey(state.schemaGroup);
     button.setAttribute("aria-pressed", String(!!selected));
-    button.append(element("strong", "", String(group.detected_type || "unknown").toUpperCase()), element("span", "", `${group.file_count} 个`));
+    button.append(element("strong", "", (group.detected_types?.join(" / ") || group.detected_type || "unknown").toUpperCase()), element("span", "", `${group.file_count} 个`));
     button.addEventListener("click", () => selectSchemaGroup(group));
     $("schema-group-list").append(button);
   }
@@ -607,15 +831,20 @@ async function loadSchemaGroups() {
     if (token !== state.schemaGroupsRequest || state.workspace !== "structure") return;
     state.schemaGroups = Array.isArray(data.schemas) ? data.schemas : [];
     $("schema-group-count").textContent = `${state.schemaGroups.length} 组`;
-    $("schema-groups-status").textContent = state.schemaGroups.length ? "选择分组查看文件。" : "尚无已保存文件。上传文件后再刷新。";
+    $("schema-groups-status").textContent = state.schemaGroups.length ? "选择分组查看文件。" : "暂无可用的结构分组。文件分析完成后可刷新查看。";
     const previous = state.schemaGroup;
     const selected = state.schemaGroups.find((group) => previous && groupKey(group) === groupKey(previous)) || state.schemaGroups[0];
-    state.schemaGroup = null;
     renderSchemaGroups();
     if (selected) await selectSchemaGroup(selected);
     else {
+      state.schemaGroup = null;
       state.schemaFiles = [];
+      state.schemaFilesTotal = 0;
+      state.schemaFileId = null;
+      ++state.schemaFilesRequest;
+      ++state.schemaDetailRequest;
       $("schema-file-list").replaceChildren();
+      $("schema-files-more").classList.add("hidden");
       $("schema-files-count").textContent = "0";
       $("schema-files-status").textContent = "还没有可关联的文件。";
       $("schema-inspector").replaceChildren(element("p", "workspace-status", "上传文件后可查看结构与筛选依据。"));
@@ -627,11 +856,12 @@ async function loadSchemaGroups() {
   }
 }
 async function selectSchemaGroup(group) {
+  if (!state.schemaGroup || groupKey(group) !== groupKey(state.schemaGroup)) state.schemaFileId = null;
   state.schemaGroup = group;
   state.schemaFiles = [];
   state.schemaFilesTotal = 0;
   ++state.schemaDetailRequest;
-  renderSchemaGroups();
+  for (const button of $("schema-group-list").children) button.setAttribute("aria-pressed", String(button.dataset.groupKey === groupKey(group)));
   $("schema-file-list").replaceChildren();
   $("schema-files-more").classList.add("hidden");
   $("schema-inspector").replaceChildren(element("p", "workspace-status", "正在加载关联文件…"));
@@ -644,28 +874,33 @@ async function loadSchemaFiles(append = false) {
   $("schema-files-status").textContent = "正在筛选关联文件…";
   $("schema-files-more").disabled = true;
   try {
-    const filter = group.schema_fingerprint ? `schema=${encodeURIComponent(group.schema_fingerprint)}` : `type=${encodeURIComponent(group.detected_type)}`;
-    const data = await api(`/files?${filter}&limit=100&offset=${append ? state.schemaFiles.length : 0}`);
-    if (token !== state.schemaFilesRequest || state.workspace !== "structure" || groupKey(state.schemaGroup) !== key) return;
+    const fallback = group.schema_fingerprint ? `schema=${encodeURIComponent(group.schema_fingerprint)}` : `type=${encodeURIComponent(group.detected_type)}`;
+    const filter = typeof group.filter_url === "string" && group.filter_url.startsWith("/files?") ? group.filter_url : `/files?${fallback}`;
+    const data = await api(`${filter}&limit=100&offset=${append ? state.schemaFiles.length : 0}`);
+    if (token !== state.schemaFilesRequest || state.workspace !== "structure" || !state.schemaGroup || groupKey(state.schemaGroup) !== key) return;
     state.schemaFiles = append ? [...state.schemaFiles, ...data.files] : data.files;
     state.schemaFilesTotal = data.total;
     $("schema-files-count").textContent = `${data.total} 个文件`;
     $("schema-files-status").textContent = `已显示 ${state.schemaFiles.length} / ${data.total} 个文件${group.schema_fingerprint ? "" : "（旧记录按格式分组）"}`;
     renderSchemaFiles();
-    if (!append && state.schemaFiles.length) await inspectSchemaFile(state.schemaFiles[0]);
+    if (!append && state.schemaFiles.length) await inspectSchemaFile(state.schemaFiles.find((file) => file.id === state.schemaFileId) || state.schemaFiles[0]);
     if (!state.schemaFiles.length) $("schema-inspector").replaceChildren(element("p", "workspace-status", "这个分组暂时没有关联文件。请刷新分组。"));
   } catch (error) {
-    if (token === state.schemaFilesRequest && state.workspace === "structure") $("schema-files-status").textContent = `加载失败：${error.message} 重新选择分组可重试。`;
+    if (token === state.schemaFilesRequest && state.workspace === "structure") {
+      $("schema-files-status").textContent = `加载失败：${error.message} 重新选择分组可重试。`;
+      if (!append) $("schema-inspector").replaceChildren(element("p", "workspace-status", "无法读取这个分组的文件。"));
+    }
   } finally {
     if (token === state.schemaFilesRequest) $("schema-files-more").disabled = false;
   }
 }
-function renderSchemaFiles(selectedId) {
+function renderSchemaFiles() {
   $("schema-file-list").replaceChildren();
   for (const file of state.schemaFiles) {
     const button = element("button", "schema-file");
     button.type = "button";
-    button.setAttribute("aria-pressed", String(file.id === selectedId));
+    button.dataset.fileId = file.id;
+    button.setAttribute("aria-pressed", String(file.id === state.schemaFileId));
     button.append(element("span", "", file.original_name), element("small", "", `${formatBytes(file.file_size)} · ${file.detected_type}`));
     button.addEventListener("click", () => inspectSchemaFile(file));
     $("schema-file-list").append(button);
@@ -730,7 +965,8 @@ function evidenceText(evidence) {
 }
 async function inspectSchemaFile(file) {
   const token = ++state.schemaDetailRequest;
-  renderSchemaFiles(file.id);
+  state.schemaFileId = file.id;
+  for (const button of $("schema-file-list").children) button.setAttribute("aria-pressed", String(button.dataset.fileId === file.id));
   $("schema-inspector").replaceChildren(element("p", "workspace-status", "正在读取该文件的 Schema 与证据…"));
   try {
     const data = await api(`/files/${encodeURIComponent(file.id)}/schemas`);
@@ -741,9 +977,10 @@ async function inspectSchemaFile(file) {
     heading.append(element("h3", "", file.original_name), badge(file));
     section.append(heading);
     const status = element("p", "workspace-status", `提取状态：${data.extraction_status || "未记录"} · 审核：${data.review?.status || "未记录"}`);
-    section.append(status, element("p", "coverage-note", evidenceText(data.evidence)));
+    section.append(status);
+    if (data.evidence) section.append(element("p", "coverage-note", evidenceText(data.evidence)));
     const candidate = data.schema?.candidates?.[0];
-    if (candidate) {
+    if (candidate?.json_schema) {
       const metadataOnly = /metadata|元数据/i.test(`${candidate.purpose || ""} ${candidate.json_schema?.description || ""}`);
       section.append(element("p", metadataOnly ? "metadata-notice" : "schema-purpose", metadataOnly ? "仅元数据，正文尚未提取。" : "根据已读取的字段生成，待复核。"));
       const fields = element("section", "inspector-section");
@@ -752,22 +989,18 @@ async function inspectSchemaFile(file) {
     } else section.append(element("p", "workspace-status", "当前文件没有可显示的结构 Schema。"));
     section.append(criteriaView(data.selection_criteria || candidate?.selection_criteria));
     const actions = element("div", "inspector-actions");
-    for (const [label, suffix] of [["下载 Schema 与依据", "/schemas?download=1"], ["下载原件", "/download"], ["查看完整文件详情", null]]) {
-      if (suffix) {
-        const link = element("a", "button button-secondary", label);
-        link.href = `/files/${encodeURIComponent(file.id)}${suffix}`;
-        link.setAttribute("download", "");
-        actions.append(link);
-      } else {
-        const button = element("button", "text-button", label);
-        button.type = "button";
-        button.addEventListener("click", () => showDetails(file.id));
-        actions.append(button);
-      }
-    }
+    const feedback = element("p", "detail-notice");
+    feedback.setAttribute("role", "status");
+    const path = `/files/${encodeURIComponent(file.id)}`;
+    actions.append(downloadLink("下载 Schema 与依据", `${path}/schemas?download=1`, `${file.id}.schema.json`, feedback));
+    actions.append(downloadLink("下载原件", `${path}/download`, file.original_name, feedback));
+    const button = element("button", "text-button", "查看完整文件详情");
+    button.type = "button";
+    button.addEventListener("click", () => showDetails(file.id, button));
+    actions.append(button);
     const advanced = element("details", "advanced-data");
     advanced.append(element("summary", "", "高级：原始 Schema 与证据 JSON"), element("pre", "schema-json", JSON.stringify(data, null, 2)));
-    section.append(actions, advanced);
+    section.append(actions, feedback, advanced);
   } catch (error) {
     if (token === state.schemaDetailRequest && state.workspace === "structure") $("schema-inspector").replaceChildren(element("p", "workspace-status", `读取失败：${error.message} 请再次选择此文件。`));
   }
@@ -778,24 +1011,29 @@ function ruleText(value) {
 function renderTaxonomy() {
   const taxonomy = state.taxonomy;
   if (!taxonomy) return;
-  const query = $("taxonomy-search").value.toLocaleLowerCase(), axis = $("taxonomy-axis").value;
-  const entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomy[kind] || {}).map(([code2, rule2]) => ({ kind, code: code2, rule: rule2 })));
-  const visible = entries.filter(({ kind, code: code2, rule: rule2 }) => (axis === "all" || axis === kind) && `${code2} ${JSON.stringify(rule2)}`.toLocaleLowerCase().includes(query));
-  if (!visible.some((entry) => entry.code === state.selectedRule)) state.selectedRule = visible[0]?.code || null;
+  const query = $("taxonomy-search").value.trim().toLocaleLowerCase(), axis = $("taxonomy-axis").value;
+  const entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomy[kind] || {}).map(([code, rule]) => ({ kind, code, rule, key: `${kind}:${code}` })));
+  const visible = entries.filter(({ kind, code, rule }) => (axis === "all" || axis === kind) && `${code} ${JSON.stringify(rule)}`.toLocaleLowerCase().includes(query));
+  if (!visible.some((entry) => entry.key === state.selectedRule)) state.selectedRule = visible[0]?.key || null;
   $("taxonomy-cards").replaceChildren();
-  for (const { kind, code: code2, rule: rule2 } of visible) {
+  for (const { kind, code, rule, key } of visible) {
     const button = element("button", "taxonomy-rule");
     button.type = "button";
-    button.setAttribute("aria-pressed", String(code2 === state.selectedRule));
-    button.append(element("span", "", rule2.label_zh || code2), element("span", "", kind === "topics" ? "主题" : "任务"));
+    button.dataset.ruleKey = key;
+    button.setAttribute("aria-pressed", String(key === state.selectedRule));
+    button.append(element("span", "", rule.label_zh || code), element("span", "", kind === "topics" ? "主题" : "任务"));
     button.addEventListener("click", () => {
-      state.selectedRule = code2;
-      renderTaxonomy();
+      state.selectedRule = key;
+      for (const item of $("taxonomy-cards").children) item.setAttribute("aria-pressed", String(item.dataset.ruleKey === key));
+      renderTaxonomyRule(visible.find((entry) => entry.key === key));
     });
     $("taxonomy-cards").append(button);
   }
   $("taxonomy-status").textContent = visible.length ? `${visible.length} 条规则` : "没有匹配的规则";
-  const selected = visible.find((entry) => entry.code === state.selectedRule), detail = $("taxonomy-rule-detail");
+  renderTaxonomyRule(visible.find((entry) => entry.key === state.selectedRule));
+}
+function renderTaxonomyRule(selected) {
+  const detail = $("taxonomy-rule-detail");
   detail.replaceChildren();
   if (!selected) {
     detail.append(element("p", "workspace-status", "换一个关键词或规则范围。"));
@@ -872,24 +1110,30 @@ async function loadTaxonomyFiles(append = false) {
 function renderTaxonomyFile(file, analysis) {
   const target = $("taxonomy-file-status");
   target.replaceChildren();
-  const classification = analysis?.classification;
-  const stateLabel = { insufficient_evidence: "证据不足，尚未生成语义标签", classified: "已有候选，待复核", no_user_text: "没有可分类的文本" }[classification?.status] || "尚未分类";
-  target.append(element("strong", "", stateLabel));
-  const labels = element("dl", "classification-labels");
-  for (const [name, key] of [["主题", "topics"], ["任务", "tasks"]]) {
-    const actual = classification?.[key] || [];
-    const text = actual.length ? actual.map((item) => {
-      const code = typeof item === "string" ? item : item.code;
-      return state.taxonomy?.[key]?.[code]?.label_zh || code;
-    }).join("、") : "未生成";
-    const row = element("div");
-    row.append(element("dt", "", name), element("dd", "", text));
-    labels.append(row);
-  }
+  target.append(topicResult(analysis?.classification));
   const button = element("button", "text-button", "查看文件详情");
   button.type = "button";
   button.addEventListener("click", () => showDetails(file.id, button));
-  target.append(labels, button);
+  target.append(button);
+}
+function topicResult(classification) {
+  const section = element("section", "topic-result");
+  section.append(element("strong", "", topicStatusLabels[classification?.status] || "尚未分类"));
+  const topics = (classification?.topics || []).map(item => topicLabel(typeof item === "string" ? item : item.code));
+  if (topics.length) section.append(element("p", "", topics.join("、")));
+  const evidence = classification?.label_evidence || [];
+  if (!evidence.length) return section;
+  const method = { image_ocr: "图片转写样本", pdf_sample: "PDF 页样本", document_sample: "文档转译样本", archive_sample: "归档成员文本样本" }[classification.input?.extractor] || "文件正文样本";
+  const details = element("details", "schema-details");
+  const list = element("ul", "topic-evidence");
+  for (const match of evidence) {
+    const item = element("li", "", `${topicLabel(match.code)} · ${match.term}`);
+    item.append(element("p", "", `${match.rule_version || classification.classifier_version} · 样本字符 ${match.start}–${match.end}`));
+    list.append(item);
+  }
+  details.append(element("summary", "", `主题判断依据 · ${method}`), list);
+  section.append(details);
+  return section;
 }
 async function inspectTaxonomyFile(id) {
   const token = ++state.taxonomyDetailRequest, file = state.taxonomyFiles.find((item) => item.id === id);
@@ -914,23 +1158,26 @@ $("taxonomy-file-select").addEventListener("change", (event) => inspectTaxonomyF
 $("taxonomy-files-more").addEventListener("click", () => loadTaxonomyFiles(true));
 $("directory-input").addEventListener("change", async (event) => {
   const files = Array.from(event.target.files);
+  event.target.value = "";
   const mapping = files.find((file) => file.name === "conversation_asset_file_names.json");
   if (mapping) {
     try {
       await importMapping(mapping);
     } catch (error) {
-      message(error.message, true);
+      uploadMessage(error.message, true);
       return;
     }
   }
   addFiles(files, true);
-  event.target.value = "";
 });
 $("mapping-input").addEventListener("change", async (event) => {
   try {
-    if (event.target.files[0]) await importMapping(event.target.files[0]);
+    if (event.target.files[0]) {
+      await importMapping(event.target.files[0]);
+      uploadMessage("");
+    }
   } catch (error) {
-    message(error.message, true);
+    uploadMessage(error.message, true);
   } finally {
     event.target.value = "";
   }
@@ -946,7 +1193,7 @@ $("forget-sessions").addEventListener("click", () => {
     localStorage.removeItem(sessionStorageKey);
   } catch {
   }
-  message("已清除本机续传记录；服务器上的未完成会话仍保留。已保存原件不受影响。");
+  uploadMessage("已清除本机续传记录。服务器上的会话与已保存原件仍可保留。");
 });
 $("file-input").addEventListener("change", (event) => {
   addFiles(event.target.files);
@@ -975,17 +1222,35 @@ $("clear-selection").addEventListener("click", () => {
   }
 });
 $("upload-button").addEventListener("click", upload);
-$("refresh-button").addEventListener("click", () => loadRecords());
+$("refresh-button").addEventListener("click", async () => {
+  if (!state.limits) await loadConfiguration();
+  await loadRecords();
+});
 $("load-more").addEventListener("click", () => loadRecords(true));
 $("search").addEventListener("input", scheduleRecordSearch);
 $("type-filter").addEventListener("change", applyRecordTypeFilter);
+$("topic-filter").addEventListener("change", applyRecordTypeFilter);
 $("open-upload").addEventListener("click", (event) => openUploadDialog(event.currentTarget));
 $("open-upload-progress").addEventListener("click", (event) => openUploadDialog(event.currentTarget));
+$("open-authentication").addEventListener("click", (event) => {
+  openUploadDialog(event.currentTarget);
+  $("api-token").focus();
+});
+$("apply-api-token").addEventListener("click", applyApiToken);
+$("api-token").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    applyApiToken();
+  }
+});
 $("close-upload").addEventListener("click", closeUploadDialog);
-$("upload-dialog").addEventListener("close", () => restoreFocus(state.uploadReturnFocus));
-$("detail-dialog").addEventListener("close", () => {
+$("upload-dialog").addEventListener("close", (event) => restoreFocus(state.uploadReturnFocus, event.target));
+$("detail-dialog").addEventListener("close", (event) => {
+  if (event.target.open) return;
   ++state.detailToken;
-  restoreFocus(state.detailReturnFocus);
+  state.disposeDetailPreview?.();
+  state.disposeDetailPreview = null;
+  restoreFocus(state.detailReturnFocus, event.target);
 });
 $("dismiss-errors").addEventListener("click", () => renderErrors([]));
 $("close-dialog").addEventListener("click", () => $("detail-dialog").close());
@@ -1002,27 +1267,69 @@ window.addEventListener("beforeunload", (event) => {
     event.returnValue = "";
   }
 });
-async function initialize() {
-  const workspaceLoad = switchWorkspace(rememberedWorkspace());
-  await Promise.all([
-    workspaceLoad,
-    loadRecords(),
-    (async () => {
-      try {
-        state.limits = await api("/config");
-        $("upload-limits").textContent = `单文件 ${state.limits.max_file_bytes ? formatBytes(state.limits.max_file_bytes) : "不限大小"}${state.limits.resumable_uploads ? " · 支持断点续传" : ""}`;
-        $("authentication").classList.toggle("hidden", !state.limits.authentication_required);
-        renderQueue();
-        const filter = fileFilter();
-        if (supportsServerFileFilters() && (filter.query || filter.type !== "all")) await loadRecords();
-        else renderRecords();
-      } catch (error) {
-        $("upload-limits").textContent = "无法读取上传设置";
-        message(`${error.message} 请刷新页面后重试。`, true);
+window.addEventListener("pagehide", () => state.disposeDetailPreview?.());
+async function applyApiToken() {
+  if (state.busy || $("apply-api-token").disabled) return;
+  const token = $("api-token").value.trim();
+  if (!token) {
+    uploadMessage("请输入访问令牌。", true);
+    return;
+  }
+  $("apply-api-token").disabled = true;
+  uploadMessage("正在验证访问令牌…");
+  try {
+    await api("/files?limit=1", { headers: { Authorization: `Bearer ${token}` } });
+    state.apiToken = token;
+    renderQueue();
+    uploadMessage("访问令牌已验证。可以查看或上传文件。");
+    await Promise.all([loadRecords(), switchWorkspace(state.workspace)]);
+  } catch (error) {
+    uploadMessage(error.message, true);
+  } finally {
+    $("apply-api-token").disabled = false;
+  }
+}
+function loadConfiguration() {
+  if (state.configurationRequest) return state.configurationRequest;
+  state.configurationRequest = (async () => {
+    $("upload-limits").textContent = "正在读取上传限制…";
+    try {
+      state.limits = await api("/config");
+      $("topic-filter").classList.toggle("hidden", !state.limits.topic_classification);
+      if (state.limits.topic_classification) {
+        $("taxonomy-heading").textContent = "主题分类与规则";
+        $("taxonomy-note").textContent = "根据转译后的正文样本匹配主题规则。展开文件状态可查看分类和判断依据。";
+        for (const [code, label] of Object.entries(state.limits.topic_labels || {})) {
+          if (code === "OTHER" || Array.from($("topic-filter").options).some(option => option.value === code)) continue;
+          const option = element("option", "", label);
+          option.value = code;
+          $("topic-filter").append(option);
+        }
       }
-    })(),
-    api("/health").catch(() => {
-    })
-  ]);
+      $("upload-limits").textContent = `单文件 ${state.limits.max_file_bytes ? formatBytes(state.limits.max_file_bytes) : "不限大小"}${state.limits.resumable_uploads ? " · 支持断点续传" : ""}`;
+      for (const id of ["authentication", "open-authentication"]) $(id).classList.toggle("hidden", !state.limits.authentication_required);
+      renderQueue();
+    } catch (error) {
+      $("upload-limits").textContent = "无法读取上传设置";
+      uploadMessage(`${error.message} 可点击文件区的“刷新”重试。`, true);
+    } finally {
+      state.configurationRequest = null;
+    }
+  })();
+  return state.configurationRequest;
+}
+async function initialize() {
+  const mode = rememberedWorkspace();
+  await switchWorkspace(mode, { load: false });
+  await Promise.all([loadConfiguration(), api("/health").catch(() => {})]);
+  if (state.limits?.authentication_required) {
+    $("empty-title").textContent = "输入访问令牌后查看文件";
+    $("empty-copy").textContent = "点击“访问令牌”完成验证。";
+    $("showing-count").textContent = "等待验证";
+    $("schema-groups-status").textContent = "验证访问令牌后可查看结构分组。";
+    $("taxonomy-status").textContent = "验证访问令牌后可查看分类规则。";
+    return;
+  }
+  await Promise.all([switchWorkspace(mode), loadRecords()]);
 }
 initialize();

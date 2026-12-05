@@ -7,14 +7,14 @@
 <title>
   DAT Lab · 文件工作台
 </title>
-<link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/static/styles.css" />
-<script src="/static/app.js" defer>
+<link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="./static/styles.css" />
+<script src="./static/app.js" defer>
 </script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/" aria-label="DAT Lab 首页">
+    <a class="brand" href="./" aria-label="DAT Lab 首页">
       <span class="brand-mark" aria-hidden="true">
         D
       </span>
@@ -47,6 +47,7 @@
   <main>
     <div id="page-message" class="notice hidden" role="status" aria-live="polite">
     </div>
+    <button id="open-authentication" class="text-button hidden" type="button">访问令牌</button>
     <div id="shared-intake" class="transfer-strip hidden" role="status" aria-live="polite">
       <span id="compact-upload-status">
         没有待上传文件
@@ -84,7 +85,7 @@
           刷新
         </button>
       </div>
-      <div class="results-toolbar">
+      <div class="results-toolbar files-toolbar">
         <input id="search" type="search" placeholder="搜索文件名" aria-label="搜索全部文件名" />
       <select id="type-filter" aria-label="文件格式">
         <option value="all">
@@ -117,6 +118,12 @@
         <option value="unknown">
           未知格式
         </option>
+      </select>
+      <select id="topic-filter" class="hidden" aria-label="文件主题">
+        <option value="all">全部主题</option>
+        <option value="unclassified">证据不足</option>
+        <option value="unsupported">无可分类正文</option>
+        <option value="pending">待分类</option>
       </select>
     </div>
     <div id="list-error" class="notice hidden" role="alert">
@@ -218,7 +225,7 @@
 <section id="workspace-taxonomy" class="workspace-panel" role="tabpanel" aria-labelledby="tab-taxonomy" tabindex="0" hidden>
   <div class="section-heading">
     <h1>
-      分类规则
+      <span id="taxonomy-heading">分类规则</span>
       <span id="taxonomy-version" class="count-badge">
         —
       </span>
@@ -227,9 +234,21 @@
       刷新
     </button>
   </div>
-  <p class="section-note">
-    主题分类尚未启用；规则供复核参考。
-  </p>
+  <p id="taxonomy-note" class="section-note">选择文件查看分类状态，选择规则查看判断条件。</p>
+  <details class="data-surface taxonomy-file-section">
+    <summary>
+      查看文件的分类状态
+      <span id="taxonomy-files-count" class="count-badge">—</span>
+    </summary>
+    <div class="taxonomy-file-controls">
+      <select id="taxonomy-file-select" aria-label="已保存文件">
+        <option value="">暂无文件</option>
+      </select>
+      <button id="taxonomy-files-more" class="text-button hidden" type="button">加载更多</button>
+    </div>
+    <p id="taxonomy-files-status" class="workspace-status" role="status"></p>
+    <div id="taxonomy-file-status" aria-live="polite"></div>
+  </details>
   <div class="results-toolbar">
     <input id="taxonomy-search" type="search" placeholder="搜索主题、任务或规则" aria-label="查找分类规则" />
   <select id="taxonomy-axis" aria-label="规则范围">
@@ -256,28 +275,6 @@
     </p>
   </section>
 </div>
-<details class="data-surface taxonomy-file-section">
-  <summary>
-    查看文件的分类状态
-    <span id="taxonomy-files-count" class="count-badge">
-      —
-    </span>
-  </summary>
-  <div class="taxonomy-file-controls">
-    <select id="taxonomy-file-select" aria-label="已保存文件">
-      <option value="">
-        暂无文件
-      </option>
-    </select>
-    <button id="taxonomy-files-more" class="text-button hidden" type="button">
-      加载更多
-    </button>
-  </div>
-  <p id="taxonomy-files-status" class="workspace-status" role="status">
-  </p>
-  <div id="taxonomy-file-status">
-  </div>
-</details>
 </section>
 </main>
 <dialog id="upload-dialog" class="upload-dialog" aria-labelledby="upload-title">
@@ -331,10 +328,13 @@
     访问令牌
   </label>
   <input id="api-token" type="password" autocomplete="off" aria-label="访问令牌" />
+  <button id="apply-api-token" class="button button-secondary" type="button">应用令牌</button>
 <p>
   令牌只保留在当前页面。
 </p>
 </div>
+<div id="upload-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+<ul id="upload-error-list" class="hidden" aria-label="需要重试的文件"></ul>
 <div id="selection" class="selection hidden">
   <div class="panel-heading">
     <span id="selection-count">

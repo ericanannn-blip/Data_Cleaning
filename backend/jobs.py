@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from .config import ROOT
 from .extraction import READER_VERSION
+from .topic_classification import POLICY_FINGERPRINT, classify_topic
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,8 @@ class Worker:
                 dependencies[name] = {"path": str(path), "size": stamp.st_size, "mtime_ns": stamp.st_mtime_ns} if stamp else None
             except OSError:
                 dependencies[name] = None
-        self.policy_key = hashlib.sha256(json.dumps({"reader_version": READER_VERSION, "dependencies": dependencies, **self.options},
+        self.policy_key = hashlib.sha256(json.dumps({"reader_version": READER_VERSION, "topic_rules": POLICY_FINGERPRINT,
+                                                   "dependencies": dependencies, **self.options},
                                                    sort_keys=True).encode()).hexdigest()
         self.thread = Thread(target=self.run, name="content-reader", daemon=True)
 
@@ -56,7 +58,12 @@ class Worker:
 
     def refresh_policy(self):
         with self.storage.connect() as connection:
-            connection.execute("""UPDATE jobs SET state='pending', attempts=0, lease_until=0
+            # Older workers cached missing originals by digest, even when another
+            # upload with the same bytes still had intact storage.
+            connection.execute("""DELETE FROM analyses WHERE policy_key=?
+                AND json_extract(result, '$.error_code')='original_missing'""", (self.policy_key,))
+            connection.execute("""UPDATE jobs SET state='pending', attempts=0, lease_until=0,
+                lease_token=NULL, error_code=NULL
                 WHERE state='completed' AND NOT EXISTS (
                     SELECT 1 FROM analyses a JOIN files f ON f.sha256=a.sha256
                     WHERE f.id=jobs.file_id AND a.policy_key=?)""", (self.policy_key,))
@@ -68,6 +75,7 @@ class Worker:
     def analysis(self, file_id):
         record = self.storage.get_file(file_id)
         with self.storage.connect() as connection:
+            connection.execute("BEGIN")
             job = connection.execute("SELECT state, attempts, error_code FROM jobs WHERE file_id = ?", (file_id,)).fetchone()
             cached = connection.execute("SELECT result FROM analyses WHERE sha256 = ? AND policy_key = ?",
                                         (record["sha256"], self.policy_key)).fetchone()
@@ -79,21 +87,26 @@ class Worker:
         with self.storage.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM analyses WHERE sha256 = ? AND policy_key = ?", (record["sha256"], self.policy_key))
-            # Changing the lease token fences a result produced by an old job.
-            connection.execute("""INSERT INTO jobs(file_id) VALUES (?) ON CONFLICT(file_id) DO UPDATE SET
-                state='pending', attempts=0, lease_until=0, lease_token=NULL, error_code=NULL""", (file_id,))
+            # The cache is shared across identical bytes, so invalidate each
+            # matching lease before a previously claimed parse can publish it.
+            connection.execute("""INSERT INTO jobs(file_id) SELECT id FROM files WHERE sha256 = ?
+                ON CONFLICT(file_id) DO UPDATE SET state='pending', attempts=0,
+                lease_until=0, lease_token=NULL, error_code=NULL, updated_at=?""", (record["sha256"], time.time()))
 
     def claim(self):
         now = time.time()
         with self.storage.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("""UPDATE jobs SET state='failed', error_code='retry_exhausted'
-                WHERE state='running' AND lease_until < ? AND attempts >= 3""", (now,))
-            connection.execute("""UPDATE jobs SET state='pending', lease_until=0
+            connection.execute("""UPDATE jobs SET state='failed', error_code='retry_exhausted',
+                lease_until=0, lease_token=NULL, updated_at=?
+                WHERE state='running' AND lease_until < ? AND attempts >= 3""", (now, now))
+            connection.execute("""UPDATE jobs SET state='pending', lease_until=0, lease_token=NULL
                 WHERE state='running' AND lease_until < ? AND attempts < 3""", (now,))
-            row = connection.execute("""SELECT jobs.file_id, files.sha256 FROM jobs JOIN files ON files.id=jobs.file_id
-                WHERE state='pending' AND lease_until=0 AND attempts < 3
-                ORDER BY jobs.rowid LIMIT 1""").fetchone()
+            row = connection.execute("""SELECT j.file_id, f.sha256 FROM jobs j JOIN files f ON f.id=j.file_id
+                WHERE j.state='pending' AND j.lease_until=0 AND j.attempts < 3 AND NOT EXISTS (
+                    SELECT 1 FROM files same_content JOIN jobs active ON active.file_id=same_content.id
+                    WHERE same_content.sha256=f.sha256 AND active.state='running')
+                ORDER BY j.rowid LIMIT 1""").fetchone()
             if row is None:
                 return None
             token = str(uuid4())
@@ -156,16 +169,23 @@ class Worker:
             connection.execute("BEGIN IMMEDIATE")
             # An explicit reprocess or another worker may have acquired the job.
             current = connection.execute("SELECT lease_token FROM jobs WHERE file_id=?", (job["file_id"],)).fetchone()
-            if current[0] != job["token"]:
+            if current is None or current[0] != job["token"]:
                 return True
             if result is None:
-                connection.execute("UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1), lease_until=0 WHERE file_id=?", (job["file_id"],))
+                connection.execute("""UPDATE jobs SET state='pending', attempts=MAX(0,attempts-1),
+                    lease_until=0, lease_token=NULL WHERE file_id=?""", (job["file_id"],))
                 return False
-            connection.execute("INSERT OR REPLACE INTO analyses VALUES (?, ?, ?, ?)",
+            if result.get("error_code") == "original_missing":
+                connection.execute("""UPDATE jobs SET state='failed', lease_until=0, lease_token=NULL,
+                    error_code='original_missing', updated_at=? WHERE file_id=?""", (time.time(), job["file_id"]))
+                return True
+            if "classification" not in result:
+                result["classification"] = classify_topic(None, kind=result.get("format", "sample_text"))
+            connection.execute("INSERT OR IGNORE INTO analyses VALUES (?, ?, ?, ?)",
                                (job["sha256"], self.policy_key, json.dumps(result, ensure_ascii=False),
                                 datetime.now(timezone.utc).isoformat()))
-            connection.execute("UPDATE jobs SET state='completed', lease_until=0, error_code=NULL, updated_at=? WHERE file_id=?",
-                               (time.time(), job["file_id"]))
+            connection.execute("""UPDATE jobs SET state='completed', lease_until=0, lease_token=NULL,
+                error_code=NULL, updated_at=? WHERE file_id=?""", (time.time(), job["file_id"]))
         return True
 
     def run(self):

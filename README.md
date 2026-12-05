@@ -11,8 +11,12 @@
 - 按文件生成 Draft 2020-12 schema，附带筛选规则、判断结果、证据和覆盖范围。
 - 保留上传原字节，支持原名映射及按检测格式下载；同名文件使用独立 ID。
 - 使用 D1 持久化记录与上传会话，R2 保存原件及 multipart 分块；数据库迁移采用追加方式。
+- 文件详情可重新分析已保存原件，刷新识别结果、结构 Schema 和覆盖范围。搜索支持上传名及映射名。
+- 可读正文在上传和重新分析时自动匹配主题规则。文件列表可按主题筛选，详情显示命中词、规则版本及样本范围。
+- 文件详情可在页面内预览原件。预览按实际识别格式打开图片、PDF 或文本，兼容原名为 `.dat` 的图片。
 
 完整接口和限制见 [分块上传说明](docs/resumable-upload-api.md)，界面操作见 [工作区说明](docs/UI_UPGRADE.md)。
+文件识别、表格清洗和规则分类的开源项目对比见 [相似项目调研](docs/comparable-projects.md)。
 
 ## 在线版本验证
 
@@ -27,7 +31,7 @@ python scripts/validate-site-schemas.py
 
 最后一项需 Python 环境已安装 `jsonschema`。本地实际存储接口测试验证了 64 MiB + 17 字节文件的下载哈希，以及 201 文件批次分页；15 个生成 schema 和样本通过校验。新版已在应用内浏览器实测导入原名映射、上传6个合成文件（含20 MiB文件）、保留上传队列、搜索及手机端详情布局。
 
-配置单文件上限为 256 MiB，不能把该配置当作已完成相同规模的实测。在线内容检查最多 64 KiB；PDF、图片、压缩包目前提供元数据 schema 和原件下载，没有执行正文提取、OCR、解压或自动语义主题分类。分类规则页展示现有词表及真实待分类状态。本轮仅调查不接大模型的分类方法，见[规则分类方案](docs/model-free-classification.md)，没有执行真实文件分类。大 JSON 不做完整结构推断。
+配置单文件上限为 256 MiB。在线 Worker 检查文件前 64 KiB，大 JSON 不做完整结构推断。图片、PDF 及归档可在私有执行环境转译和抽样，再使用同一规则生成主题候选。流程和覆盖范围见 [规则分类方案](docs/model-free-classification.md)。
 
 仓库不包含真实 DAT、原名映射、私人语料、凭据、运行数据库或测试上传结果。公开源码仓库不改变在线站点的私有访问权限。
 
@@ -101,13 +105,15 @@ docker compose up --build -d
 | `POST /batches` | 创建可持续追加的批次 |
 | `POST /files?batch_id=…&filename=x.dat` | 向已有批次追加原始流或 multipart |
 | `GET /batches/{id}?after=…&limit=200` | 批次结果按游标分页 |
-| `GET /files?limit=100&offset=0` | 原有文件索引、数量统计和分页 |
+| `GET /files?limit=100&offset=0` | 文件索引、数量统计和分页，支持 `q`、`type`、`schema` 筛选 |
 | `GET /files/{id}` | 原有格式识别元数据 |
 | `GET /files/{id}/analysis` | 持久解析任务状态、内容样本、读取结果 |
-| `GET /files/{id}/schemas` | 三套内容 schema 和抽样证据 |
+| `GET /files/{id}/schemas` | 三套内容 schema 和抽样证据，`?download=1` 下载 JSON |
 | `GET /schemas` | 按内容结构指纹汇总的 schema 目录 |
 | `POST /files/{id}/reprocess` | 清除当前内容缓存并重新排队，HTTP 202 |
 | `GET /files/{id}/download` | 下载原始字节，强制 attachment，不内联执行 |
+| `GET /files/{id}/preview` | 原件预览数据。图片和 PDF 有大小上限，文本返回有界前缀 |
+| `GET /taxonomy` | 分类规则词表与版本 |
 
 multipart 示例（为每个文件增加一个 `files` 字段）：
 

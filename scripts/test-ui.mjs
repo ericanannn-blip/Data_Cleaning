@@ -4,22 +4,33 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 
 class Element {
-  constructor() {
+  constructor(tag) {
+    this.tagName = tag?.toUpperCase();
     this.value = '';
     this.open = false; this.isConnected = true;
     this.children = [];
     this.attributes = {};
     this.listeners = {};
     this.dataset = {};
-    this.classList = { toggle() {}, add() {}, remove() {} };
+    this.classes = new Set();
+    this.classList = {
+      toggle: (name, force) => force ? this.classes.add(name) : this.classes.delete(name),
+      add: name => this.classes.add(name),
+      remove: name => this.classes.delete(name),
+    };
   }
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   addEventListener(name, handler) { (this.listeners[name] ||= []).push(handler); }
   setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
   focus() { this.focused = true; }
+  contains(element) { return element === this || this.children.some(child => child.contains?.(element)); }
   showModal() { this.open = true; }
   close() { this.open = false; for(const handler of this.listeners.close||[])handler({target:this}); }
   get options() { return this.children; }
@@ -30,16 +41,18 @@ const elements = new Map();
 const localValues = new Map();
 const context = vm.createContext({
   document: {
+    baseURI: 'https://dat-lab.example/preview/',
     addEventListener() {},
-    createElement: () => new Element(),
+    createElement: tag => new Element(tag),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
     },
   },
   window: { addEventListener() {} },
+  navigator: { pdfViewerEnabled: true },
   crypto: webcrypto,
-  Blob, File, AbortSignal, console, setTimeout, clearTimeout,
+  Blob, File, URL, URLSearchParams, AbortController, AbortSignal, TextDecoder, console, setTimeout, clearTimeout,
   localStorage: {
     getItem: key => localValues.get(key) || null,
     setItem: (key, value) => localValues.set(key, value),
@@ -58,6 +71,7 @@ const source = fs.readFileSync(new URL('../backend/static/app.js', import.meta.u
 assert.match(source, /initialize\(\);\s*$/);
 vm.runInContext(source.replace(/initialize\(\);\s*$/, ''), context);
 const run = code => vm.runInContext(code, context);
+assert.equal(run('applicationUrl("/files?limit=1")'), 'https://dat-lab.example/preview/files?limit=1');
 // Match the native select defaults supplied by index.html.
 elements.get('taxonomy-axis').value = 'all';
 elements.get('type-filter').value = 'all';
@@ -217,15 +231,17 @@ assert.equal((await run('uploadChunked(reservedFile,"batch")')).id, 'reserved-se
 assert.equal(reservedPuts, 2, 'A matching hash/size with null ETag must not reconcile as success.');
 
 // Client normalization must match the authoritative server function exactly.
-const serverAnalysis = fs.readFileSync(new URL('../site/file-analysis.js', import.meta.url), 'utf8');
-const safeNameLine = serverAnalysis.split(/\r?\n/).find(line => line.startsWith('export const safeName='));
-assert.ok(safeNameLine, 'The test must compare against the actual server safeName implementation.');
-const serverSafeName = vm.runInNewContext(safeNameLine.replace('export const safeName=', '').replace(/;$/, ''));
+const serverAnalysis = await build({
+  entryPoints: [fileURLToPath(new URL('../site/file-analysis.js', import.meta.url))],
+  bundle: true, platform: 'node', format: 'esm', write: false,
+});
+const { safeName: serverSafeName } = await import(`data:text/javascript,${encodeURIComponent(serverAnalysis.outputFiles[0].text)}`);
 const nameCases = [
   ['folder/source.dat', 'folder/report.pdf'],
   ['C:\\private\\source.dat', 'C:\\private\\photo.png'],
   ['control\u0000\u001f\u007f.dat', 'report\u0000\u001f\u007f.pdf'],
   ['s'.repeat(300) + '.dat', 'm'.repeat(600) + '.pdf'],
+  ['😀'.repeat(260) + '.dat', 'r'.repeat(254) + '😀.pdf'],
   ['empty.dat', '\u0000\u001f\u007f'],
 ];
 for (const [sourceName, mappingName] of nameCases) {
@@ -278,6 +294,9 @@ assert.notEqual(await run('sessionKey(sameName[0])'),await run('sessionKey(sameN
 context.identicalCopies = [new File(['same'], 'copies.dat', {lastModified:1}), new File(['same'], 'copies.dat', {lastModified:1})];
 run('state.queue=[];addFiles(identicalCopies,false)');
 assert.notEqual(await run('sessionKey(identicalCopies[0])'),await run('sessionKey(identicalCopies[1])'),'Repeated identical copies need independent sessions.');
+context.replacementCopy = new File(['same'], 'copies.dat', {lastModified:1});
+run('state.queue.shift();addFiles([replacementCopy])');
+assert.notEqual(await run('sessionKey(identicalCopies[1])'), await run('sessionKey(replacementCopy)'), 'Removing one duplicate must not reuse the session identity of the queued duplicate.');
 
 // Workspaces use real response shapes, retain active upload state, and render distinct panels.
 const textOf = element => [element.textContent || '', ...element.children.map(textOf)].join(' ');
@@ -325,6 +344,17 @@ assert.match(textOf(elements.get('schema-inspector')), /integer/);
 assert.match(textOf(elements.get('schema-inspector')), /必填/);
 assert.match(textOf(elements.get('schema-inspector')), /coverage-v1/);
 assert.match(textOf(elements.get('schema-inspector')), /字节覆盖不等于正文提取/);
+const secondSchemaFile = { ...schemaFile, id: 'second', original_name: 'second.json' };
+context.schemaPaginationApi = async path => {
+  if (path.startsWith('/files?')) return { files: [secondSchemaFile], total: 2 };
+  return schemaResponse;
+};
+run('api=schemaPaginationApi;state.schemaFilesTotal=2');
+await run('loadSchemaFiles(true)');
+assert.equal(elements.get('schema-file-list').children[0].attributes['aria-pressed'], 'true');
+assert.equal(elements.get('schema-file-list').children[1].attributes['aria-pressed'], 'false');
+assert.match(textOf(elements.get('schema-inspector')), /observed\.json/);
+run('api=workspaceApi');
 
 await run('switchWorkspace("taxonomy")');
 assert.equal(elements.get('workspace-structure').hidden, true);
@@ -339,8 +369,14 @@ const firstRuleText=textOf(elements.get('taxonomy-rule-detail'));
 elements.get('taxonomy-cards').children[1].listeners.click[0]();
 assert.notEqual(textOf(elements.get('taxonomy-rule-detail')),firstRuleText,'Selecting a different rule must update its detail.');
 
-assert.match(textOf(elements.get('taxonomy-file-status')), /证据不足，尚未生成语义标签/);
-assert.match(textOf(elements.get('taxonomy-file-status')), /未生成/);
+assert.match(textOf(elements.get('taxonomy-file-status')), /证据不足，尚未分类/);
+const classified = { status: 'classified', classifier_version: 'topic-rules-1.0.0', topics: [{ code: 'STEM' }],
+  label_evidence: [{ code: 'STEM', term: '微积分', start: 4, end: 7 }], input: { extractor: 'pdf_sample' } };
+context.classified = classified;
+const topicPanel = run('topicResult(classified)');
+assert.match(textOf(topicPanel), /已生成主题，待复核/);
+assert.match(textOf(topicPanel), /PDF 页样本/);
+assert.match(textOf(topicPanel), /微积分/);
 assert.equal(run('state.busy'), true, 'Workspace loading must not stop an upload.');
 elements.get('taxonomy-axis').value = 'tasks';
 run('renderTaxonomy()');
@@ -460,4 +496,139 @@ assert.match(textOf(elements.get('detail-body')),/尚未分类/);
 run('$("detail-dialog").close()');
 assert.equal(context.detailTrigger.focused,true);
 
-console.log('PASS: compact file table, persistent upload dialog, drawer focus, server search/pagination, selected rule details; bounded chunks, ETag retry, safe names, duplicate files, 3901-file queue; three workspace panels; schema filtering/tree/criteria; actual taxonomy rules and honest pending state; preference; keyboard focus; stale response rejection; active upload preserved.');
+// A queued close event must not steal focus from the user's next control.
+await run('showDetails("schema-file",detailTrigger)');
+context.document.activeElement = elements.get('search');
+context.detailTrigger.focused = false;
+run('$("detail-dialog").close()');
+assert.equal(context.detailTrigger.focused, false);
+delete context.document.activeElement;
+
+// A failed analysis leaves original metadata and downloads available.
+context.partialDetailApi = async path => {
+  if (path.endsWith('/analysis')) throw new Error('Synthetic broken analysis');
+  return schemaFile;
+};
+run('api=partialDetailApi');
+await run('showDetails("schema-file",detailTrigger)');
+assert.match(textOf(elements.get('detail-body')), /下载原件/);
+assert.match(textOf(elements.get('detail-body')), /Synthetic broken analysis/);
+assert.equal(elements.get('detail-title').textContent, schemaFile.original_name);
+run('$("detail-dialog").close()');
+
+// Original previews are lazy, authenticated, inert for text and bounded to supported media types.
+function findElement(root, predicate) {
+  if (predicate(root)) return root;
+  for (const child of root.children) {
+    const match = findElement(child, predicate);
+    if (match) return match;
+  }
+}
+const previewNodes = () => {
+  const detail = elements.get('detail-body');
+  return {
+    button: findElement(detail, item => item.id === 'toggle-original-preview'),
+    panel: findElement(detail, item => item.id === 'original-preview'),
+  };
+};
+const click = button => button.listeners.click[0]();
+const previewResponse = (kind, mime, body, headers = {}) => new Response(body, {
+  headers: { 'X-Preview-Kind': kind, 'X-Preview-Mime': mime, 'X-Preview-Truncated': '0', ...headers },
+});
+const originalText = '<script>document.title = "unexpected"</script>';
+let nextPreview = () => previewResponse('text', 'text/plain', Buffer.concat([Buffer.from(originalText), Buffer.from([0xe4])]), {
+  'X-Preview-Encoding': 'utf-8', 'X-Preview-Truncated': '1',
+});
+const previewRequests = [];
+context.fetch = (url, init) => {
+  previewRequests.push({ url, init });
+  return Promise.resolve(nextPreview());
+};
+run('api=drawerApi;state.limits={original_preview:true};state.apiToken="preview-token"');
+await run('showDetails("schema-file",detailTrigger)');
+let { button: previewToggle, panel: previewPanel } = previewNodes();
+assert.equal(previewPanel.hidden, true);
+assert.equal(previewRequests.length, 0, 'Opening details must not fetch original bytes.');
+await click(previewToggle);
+assert.equal(previewToggle.getAttribute('aria-expanded'), 'true');
+assert.equal(previewRequests[0].url, 'https://dat-lab.example/preview/files/schema-file/preview');
+assert.equal(previewRequests[0].init.headers.Authorization, 'Bearer preview-token');
+const previewPre = findElement(previewPanel, item => item.tagName === 'PRE');
+assert.equal(previewPre.textContent, originalText);
+assert.match(textOf(previewPanel), /仅展示原件开头/);
+assert.equal(findElement(previewPanel, item => item.tagName === 'SCRIPT'), undefined);
+click(previewToggle);
+assert.equal(previewPanel.hidden, true);
+assert.equal(previewToggle.getAttribute('aria-expanded'), 'false');
+
+nextPreview = () => previewResponse('image', 'image/png', new Uint8Array([1, 2, 3]));
+await click(previewToggle);
+const previewImage = findElement(previewPanel, item => item.tagName === 'IMG');
+assert.ok(previewImage?.src.startsWith('blob:'));
+assert.equal((await (await fetch(previewImage.src)).blob()).type, 'image/png');
+await run('showDetails("next-file",detailTrigger)');
+await assert.rejects(() => fetch(previewImage.src));
+assert.equal(previewPanel.hidden, true, 'Switching records must discard the previous preview.');
+({ button: previewToggle, panel: previewPanel } = previewNodes());
+
+nextPreview = () => previewResponse('pdf', 'application/pdf', new Uint8Array([1, 2, 3]));
+await click(previewToggle);
+const previewFrame = findElement(previewPanel, item => item.tagName === 'IFRAME');
+assert.equal((await (await fetch(previewFrame.src)).blob()).type, 'application/pdf');
+click(previewToggle);
+context.navigator.pdfViewerEnabled = false;
+await click(previewToggle);
+assert.equal(findElement(previewPanel, item => item.tagName === 'IFRAME'), undefined);
+assert.match(textOf(previewPanel), /无法在页面中显示 PDF/);
+click(previewToggle);
+context.navigator.pdfViewerEnabled = true;
+nextPreview = () => previewResponse('image', 'image/svg+xml', '<svg onload="alert(1)"></svg>');
+await click(previewToggle);
+assert.equal(findElement(previewPanel, item => item.tagName === 'IMG'), undefined);
+assert.match(textOf(previewPanel), /预览失败/);
+click(previewToggle);
+
+nextPreview = () => new Response('{"detail":"gone"}', { status: 410 });
+await click(previewToggle);
+assert.match(textOf(previewPanel), /原件已无法读取/);
+const retryPreview = findElement(previewPanel, item => item.className?.includes('preview-retry'));
+let finishPreview;
+nextPreview = () => new Promise(resolve => { finishPreview = resolve; });
+click(retryPreview);
+const pendingPreview = previewRequests.at(-1);
+run('$("detail-dialog").close()');
+assert.equal(pendingPreview.init.signal.aborted, true);
+finishPreview(previewResponse('text', 'text/plain', 'old preview'));
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(previewPanel.hidden, true);
+assert.doesNotMatch(textOf(previewPanel), /old preview/);
+
+// Python raw uploads return the current result alongside older batch results.
+const rawFiles = ['first.dat', 'failure.dat', 'last.dat'].map(name => new File([name], name));
+const rawRequests = [];
+context.rawFiles = rawFiles;
+context.rawBatchApi = async path => path === '/batches' ? { batch_id: 'raw' } : { files: [], total: 0 };
+context.XMLHttpRequest = class {
+  upload = {};
+  open(method, url) { this.url = new URL(url); assert.equal(method, 'POST'); }
+  setRequestHeader() {}
+  send(file) {
+    rawRequests.push(file.name);
+    const records = [{ id: 'previous-raw-file' }];
+    this.status = file.name === 'failure.dat' ? 413 : 200;
+    this.response = this.status === 200 ? { files: records, uploaded_file: { id: file.name } } : { files: records, detail: 'raw request failed' };
+    assert.equal(this.url.pathname, '/preview/files');
+    assert.equal(this.url.searchParams.get('filename'), file.name);
+    assert.equal(this.url.searchParams.get('include_batch'), 'false');
+    this.onload();
+  }
+};
+run('api=rawBatchApi;state.limits={max_file_bytes:10000};state.queue=rawFiles;state.busy=false');
+await run('upload()');
+assert.deepEqual(rawRequests, rawFiles.map(file => file.name));
+assert.deepEqual(Array.from(run('state.queue'), file => file.name), ['failure.dat']);
+assert.match(textOf(elements.get('upload-error-list')), /failure\.dat：raw request failed/);
+assert.match(elements.get('upload-feedback').textContent, /已保存 2 个文件/);
+assert.ok(elements.get('upload-progress').classes.has('hidden'), 'Finished transfers must not report uploading.');
+
+console.log('PASS: prefixed routes, details and lazy original previews, server filters, schema pagination, bounded chunk resume, duplicate identities, and correct raw upload partial results.');

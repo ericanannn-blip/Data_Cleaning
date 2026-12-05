@@ -7,7 +7,6 @@ instructions are executed. Extension and declared MIME are never trusted.
 from __future__ import annotations
 
 import bz2
-import codecs
 import csv
 import gzip
 import io
@@ -25,10 +24,12 @@ import zipfile
 from datetime import date, datetime
 from pathlib import Path
 
-from .inspection import reader
+from .inspection import decode_sample, reader
 from .schemas import infer_schemas
+from .topic_classification import classify_records
 
-READER_VERSION = "3.0"
+READER_VERSION = "3.1"
+JSON_RECORD_KEYS = ("records", "rows", "data", "events", "items")
 
 
 def safe_value(value, depth=0):
@@ -51,22 +52,6 @@ def safe_value(value, depth=0):
     return str(value)[:2048]
 
 
-def decode_sample(data, complete=False):
-    encodings = ("utf-32",) if data.startswith((b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")) else (
-        "utf-16",) if data.startswith((b"\xff\xfe", b"\xfe\xff")) else (
-        "utf-8-sig",) if data.startswith(b"\xef\xbb\xbf") else ("utf-8", "gb18030")
-    for encoding in encodings:
-        try:
-            # A sampled window can end within a character. Buffer that partial
-            # character; never strip arbitrary binary bytes to manufacture text.
-            text = codecs.getincrementaldecoder(encoding)().decode(data, final=complete)
-            if text and reader.is_readable(text):
-                return text, encoding
-        except UnicodeError:
-            continue
-    return None
-
-
 def spread(items, budget):
     if len(items) <= budget:
         return items
@@ -80,21 +65,95 @@ def windows(path, budget):
     if size <= budget:
         with path.open("rb") as stream:
             return [(0, stream.read(budget))]
-    widths = [budget // 2, budget // 4, budget - budget // 2 - budget // 4]
+    widths = [(budget + 1) // 2, budget // 4, budget - (budget + 1) // 2 - budget // 4]
     offsets = [0, max(0, size // 2 - widths[1] // 2), max(0, size - widths[2])]
     result = []
     with path.open("rb") as stream:
-        for offset, width in zip(offsets, widths):
+        for index, (offset, width) in enumerate(zip(offsets, widths)):
+            if not width:
+                continue
             # Align UTF-16/32 code units too; no significance for other encodings.
-            offset -= offset % 4
+            offset = offset + (-offset) % 4 if index == 2 else offset - offset % 4
             stream.seek(offset)
-            result.append((offset, stream.read(width)))
+            data = stream.read(width)
+            if data:
+                result.append((offset, data))
     return result
 
 
+def whole_lines(text, leading_cut=False, trailing_cut=False):
+    lines = text.splitlines(keepends=True)
+    if lines and trailing_cut and not lines[-1].endswith(("\n", "\r")):
+        lines.pop()
+    return "".join(lines[1:] if leading_cut else lines)
+
+
+def available_column(name, used):
+    candidate, suffix = name, 2
+    while candidate in used:
+        candidate, suffix = f"{name}_{suffix}", suffix + 1
+    return candidate
+
+
+def unique_columns(header):
+    originals = {name for name in header if name}
+    columns, used, next_number = [], set(), {}
+    for index, name in enumerate(header, 1):
+        column = name
+        if not name or name in used:
+            base = name or f"column_{index}"
+            column, number = base, next_number.get(base, 2)
+            while column in originals or column in used:
+                column, number = f"{base}_{number}", number + 1
+            next_number[base] = number
+        columns.append(column)
+        used.add(column)
+    return columns
+
+
+def json_record(value):
+    return safe_value(value) if isinstance(value, dict) else {"value": safe_value(value)}
+
+
+def prefix_json_records(text, limit):
+    import ijson
+
+    source = io.BytesIO(text.encode("utf-8"))
+    records = []
+    if text.lstrip().startswith("["):
+        values = ijson.items(source, "item", use_float=True)
+    else:
+        arrays = set()
+        try:
+            for prefix, event, _ in ijson.parse(source, use_float=True):
+                if event == "start_array" and prefix in JSON_RECORD_KEYS:
+                    arrays.add(prefix)
+        except ijson.JSONError:
+            pass  # The bounded prefix can end within a value.
+        source.seek(0)
+        key = next((key for key in JSON_RECORD_KEYS if key in arrays), None)
+        if key is None:
+            record = {}
+            try:
+                for name, value in itertools.islice(ijson.kvitems(source, "", use_float=True), min(limit, 512)):
+                    record[name] = safe_value(value)
+            except ijson.JSONError:
+                pass
+            return [record] if record else []
+        values = ijson.items(source, key + ".item", use_float=True)
+    try:
+        for value in itertools.islice(values, limit):
+            records.append(json_record(value))
+    except ijson.JSONError:
+        pass  # Keep the complete records parsed before the sample boundary.
+    return records
+
+
 def text_records(path, options, warnings):
+    size = path.stat().st_size
+    complete = size <= options["bytes"]
     parts = windows(path, options["bytes"])
-    decoded = decode_sample(parts[0][1], complete=path.stat().st_size <= options["bytes"])
+    decoded = decode_sample(parts[0][1], complete=complete)
     if not decoded:
         return None
     first, encoding = decoded
@@ -103,62 +162,52 @@ def text_records(path, options, warnings):
         window_encoding = "utf-16-be" if parts[0][1].startswith(b"\xfe\xff") else "utf-16-le"
     elif encoding == "utf-32":
         window_encoding = "utf-32-be" if parts[0][1].startswith(b"\x00\x00\xfe\xff") else "utf-32-le"
-    texts = [first]
-    for _, data in parts[1:]:
+    texts = [whole_lines(first, trailing_cut=not complete)]
+    for offset, data in parts[1:]:
         text = data.decode(window_encoding, errors="replace")
-        lines = text.splitlines()
-        texts.append("\n".join(lines[1:-1]))
+        texts.append(whole_lines(text, leading_cut=True, trailing_cut=offset + len(data) < size))
     limit = options["rows"]
     stripped = first.lstrip()
     if stripped.startswith("{\\rtf"):
         from striprtf.striprtf import rtf_to_text
         return "rtf", "document", [{"text": rtf_to_text(first)[:2048]}], {"encoding": encoding}, parts
     if stripped.startswith(("{", "[")):
-        import ijson
-        records = []
-        # JSON lines are sampled at several byte positions, unlike JSON arrays.
-        lines = first.splitlines()
-        if len(lines) > 1 and all(line.lstrip().startswith("{") for line in lines[:3] if line.strip()):
+        lines = [line for line in first.splitlines() if line.strip()]
+        try:
+            jsonl = (len(lines) > 1 and (complete or lines[1].lstrip().startswith("{"))
+                     and isinstance(json.loads(lines[0]), dict))
+        except (ValueError, RecursionError):
+            jsonl = False
+        if jsonl:
+            records = []
             failed = 0
             for text in texts:
-                for line in spread(text.splitlines(), max(1, limit // len(texts))):
+                lines = [line for line in text.splitlines() if line.strip()]
+                for line in spread(lines, max(1, limit // len(texts))):
                     try:
-                        value = json.loads(line)
-                        records.append(safe_value(value) if isinstance(value, dict) else {"value": safe_value(value)})
-                    except ValueError:
+                        records.append(json_record(json.loads(line)))
+                    except (ValueError, RecursionError):
                         failed += 1
             if failed:
-                warnings.append(f"{failed} sampled JSONL lines could not be parsed (including possible cut boundaries)")
+                warnings.append(f"{failed} sampled JSONL lines could not be parsed")
             return "jsonl", "tabular", records[:limit], {"encoding": encoding}, parts
-        with path.open("r", encoding=encoding) as text_stream:
-            # ijson consumes bytes; transcode non-UTF8 inputs incrementally.
-            class EncodedStream:
-                def read(self, amount=-1):
-                    return text_stream.read(amount).encode("utf-8")
-            stream = EncodedStream()
+        metadata = {"encoding": encoding}
+        if complete:
             try:
-                if stripped.startswith("["):
-                    values = itertools.islice(ijson.items(stream, "item", use_float=True), limit)
-                    records = [safe_value(v) if isinstance(v, dict) else {"value": safe_value(v)} for v in values]
-                elif path.stat().st_size <= options["bytes"]:
-                    value = json.load(text_stream)
-                    array = next((value[k] for k in ("records", "rows", "data", "events", "items")
-                                  if isinstance(value.get(k), list)), None)
-                    records = ([safe_value(v) if isinstance(v, dict) else {"value": safe_value(v)} for v in array[:limit]]
-                               if array is not None else [safe_value(value)])
-                else:
-                    match = re.search(r'"(records|rows|data|events|items)"\s*:\s*\[', first)
-                    if match:
-                        values = itertools.islice(ijson.items(stream, match[1] + ".item", use_float=True), limit)
-                        records = [safe_value(v) if isinstance(v, dict) else {"value": safe_value(v)} for v in values]
-                    else:
-                        pairs = itertools.islice(ijson.kvitems(stream, "", use_float=True), min(limit, 512))
-                        records = [{str(k): safe_value(v) for k, v in pairs}]
-                warnings.append("JSON records sampled from the prefix; the unsampled suffix was not validated")
-                return "json", "tabular", records, {"encoding": encoding}, parts[:1]
-            except (ValueError, ijson.JSONError) as exc:
+                value = json.loads(first)
+            except (ValueError, RecursionError) as exc:
                 warnings.append("JSON-like content has invalid sampled syntax: " + type(exc).__name__)
-                return "json", "document", [{"text": first[:2048]}], {"encoding": encoding, "invalid_syntax": True}, parts
+                return "json", "document", [{"text": first[:2048]}], {**metadata, "invalid_syntax": True}, parts
+            values = value if isinstance(value, list) else next((value[key] for key in JSON_RECORD_KEYS
+                     if isinstance(value.get(key), list)), [value])
+            records = [json_record(item) for item in values[:limit]]
+        else:
+            records = prefix_json_records(first, limit)
+            warnings.append("JSON records sampled from the prefix; the unsampled suffix was not validated")
+            if not records:
+                metadata["insufficient_sample"] = True
+                warnings.append("No complete JSON record fit in the sampled prefix")
+        return "json", "tabular", records, metadata, parts[:1]
     if stripped.startswith("<"):
         if re.match(r"(?is)^\s*(<!doctype\s+html|<html\b)", first):
             from html.parser import HTMLParser
@@ -167,10 +216,10 @@ def text_records(path, options, warnings):
                     super().__init__()
                     self.pieces, self.hidden = [], 0
                 def handle_starttag(self, tag, attrs):
-                    if tag in {"script", "style"}:
+                    if tag in {"head", "script", "style", "template"}:
                         self.hidden += 1
                 def handle_endtag(self, tag):
-                    if tag in {"script", "style"}:
+                    if tag in {"head", "script", "style", "template"}:
                         self.hidden = max(0, self.hidden - 1)
                 def handle_data(self, data):
                     if not self.hidden:
@@ -178,7 +227,7 @@ def text_records(path, options, warnings):
             parser = TextParser()
             parser.feed(first)
             return "html", "document", [{"text": " ".join(parser.pieces)[:2048]}], {"encoding": encoding}, parts
-        if path.stat().st_size <= options["bytes"]:
+        if complete:
             from defusedxml import ElementTree
             root = ElementTree.fromstring(first, forbid_dtd=True)
             records = []
@@ -192,10 +241,10 @@ def text_records(path, options, warnings):
         warnings.append("Large XML was sampled as text; structure needs a streaming domain-specific adapter")
         return "xml", "document", [{"text": t[:2048]} for t in texts], {"encoding": encoding}, parts
     try:
-        dialect = csv.Sniffer().sniff(first[:8192], delimiters=",\t;|")
+        dialect = csv.Sniffer().sniff(whole_lines(texts[0][:8192], trailing_cut=len(texts[0]) > 8192), delimiters=",\t;|")
     except csv.Error:
         dialect = None
-        lines = first.splitlines()[:20]
+        lines = texts[0].splitlines()[:20]
         if lines:
             choices = [delimiter for delimiter in ",\t;|" if lines[0].count(delimiter) and
                        sum(delimiter in line for line in lines) >= max(2, len(lines) // 2)]
@@ -205,25 +254,20 @@ def text_records(path, options, warnings):
                 warnings.append("Delimiter inferred despite inconsistent row widths")
     numeric = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
     whitespace = not dialect and any(len(cells := line.split()) > 1 and all(numeric.fullmatch(cell) for cell in cells)
-                                    for line in first.splitlines()[:20])
+                                    for line in texts[0].splitlines()[:20])
     if dialect or whitespace:
         def rows_for(text):
             if whitespace:
                 return [re.split(r"\s+", line.strip()) for line in text.splitlines() if line.strip()]
-            return list(csv.reader(io.StringIO(text), dialect))
-        rows = rows_for(first)
+            return [row for row in csv.reader(io.StringIO(text, newline=""), dialect) if row]
+        rows = rows_for(texts[0])
         if len(rows) > 1:
             is_header = any(not numeric.fullmatch(cell.strip()) for cell in rows[0])
             header = rows.pop(0) if is_header else [f"column_{i + 1}" for i in range(len(rows[0]))]
-            unique = []
-            for i, name in enumerate(header):
-                base = name.strip() or f"column_{i + 1}"
-                candidate, suffix = base, 2
-                while candidate in unique:
-                    candidate, suffix = f"{base}_{suffix}", suffix + 1
-                unique.append(candidate)
+            unique = unique_columns([name.strip() for name in header])
             if unique != header:
                 warnings.append("Blank or duplicate source headers were disambiguated; original headers are retained in metadata")
+            extra_column = available_column("_extra_cells", set(unique))
             records, ragged = [], 0
             for index, text in enumerate(texts):
                 selected = rows if index == 0 else rows_for(text)
@@ -232,14 +276,14 @@ def text_records(path, options, warnings):
                         ragged += 1
                     record = dict(zip(unique, row))
                     if len(row) > len(unique):
-                        record["_extra_cells"] = row[len(unique):]
+                        record[extra_column] = row[len(unique):]
                     records.append(safe_value(record))
             if ragged:
                 warnings.append(f"{ragged} sampled rows have a different width from the header")
             return "table", "tabular", records[:limit], {"encoding": encoding, "source_headers": header,
                     "delimiter": "whitespace" if whitespace else dialect.delimiter, "header_inferred": is_header}, parts
     return "text", "document", [{"text": text[:2048], "sample_offset": offset}
-            for (offset, _), text in zip(parts, texts)], {"encoding": encoding}, parts
+            for (offset, _), text in zip(parts, [first, *texts[1:]])], {"encoding": encoding}, parts
 
 
 def ocr_image(image, options, warnings):
@@ -289,19 +333,19 @@ def office_records(path, fmt, options, warnings):
             with path.open("rb") as source:
                 workbook = openpyxl.load_workbook(source, read_only=True, data_only=False, keep_links=False)
                 try:
-                    for sheet in workbook.worksheets[:options["pages"]]:
+                    sheets = workbook.worksheets[:options["pages"]]
+                    for index, sheet in enumerate(sheets):
+                        remaining = options["rows"] - len(records)
+                        if not remaining:
+                            break
                         iterator = sheet.iter_rows(values_only=True)
-                        header = [str(v) if v is not None else f"column_{i + 1}"
-                                  for i, v in enumerate(next(iterator, ()))]
-                        # Duplicate columns remain distinct, just as for CSV.
-                        counts = {}
-                        for i, name in enumerate(header):
-                            counts[name] = counts.get(name, 0) + 1
-                            if counts[name] > 1:
-                                header[i] = f"{name}_{counts[name]}"
-                                warnings.append("Duplicate workbook headers were disambiguated")
-                        for row in itertools.islice(iterator, max(1, options["rows"] // options["pages"])):
-                            records.append(safe_value({"_sheet": sheet.title, **dict(zip(header, row))}))
+                        header = [str(value) if value is not None else "" for value in next(iterator, ())]
+                        columns = unique_columns(header)
+                        if columns != header:
+                            warnings.append(f"Blank or duplicate workbook headers were disambiguated in {sheet.title}")
+                        sheet_column = available_column("_sheet", set(columns))
+                        for row in itertools.islice(iterator, max(1, remaining // (len(sheets) - index))):
+                            records.append(safe_value({sheet_column: sheet.title, **dict(zip(columns, row))}))
                 finally:
                     workbook.close()
             warnings.append("Workbook formulas are preserved as strings and are never executed")
@@ -505,6 +549,8 @@ def extract(path: Path, options: dict, depth=0) -> dict:
                             byte_offsets=[offset for offset, _ in parts], bytes_read=sum(len(data) for _, data in parts))
             if metadata.get("invalid_syntax"):
                 status = "corrupt"
+            elif metadata.get("insufficient_sample"):
+                status = "needs_review"
         elif fmt in {"7z", "rar"}:
             status = "dependency_missing"
             warnings.append("This archive requires an optional format-specific reader")
@@ -555,10 +601,12 @@ def extract(path: Path, options: dict, depth=0) -> dict:
 def result(fmt, family, status, metadata, records, sampling, warnings, options):
     records = [safe_value(record) for record in records[:options["rows"]]]
     sampling["records_sampled"] = len(records)
-    schema = infer_schemas(records, family, sampling, warnings) if records else {"candidates": [], "sampling": sampling}
+    schema = (infer_schemas(records, family, sampling, warnings) if records and status != "corrupt"
+              else {"candidates": [], "sampling": sampling})
     return {"reader_version": READER_VERSION, "format": fmt, "family": family,
             "status": status, "metadata": safe_value(metadata), "sample": records[:5],
-            "sampling": sampling, "warnings": warnings, "schema": schema}
+            "sampling": sampling, "warnings": warnings, "schema": schema,
+            "classification": classify_records(fmt, family, status, metadata, records)}
 
 
 def main():
