@@ -14,7 +14,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
+try:
+    from jsonschema import Draft202012Validator
+except ImportError:  # pragma: no cover - optional runtime validator when using minimal requirements-lock.txt
+    Draft202012Validator = None
 
 from .config import ROOT
 from .extractors.base import category_for_type, mime_and_extension_for_type
@@ -164,7 +167,9 @@ CLAUSE_JSON_SCHEMA: dict[str, Any] = {
     },
 }
 
-_BUNDLE_VALIDATOR = Draft202012Validator(CLAUSE_JSON_SCHEMA)
+_BUNDLE_VALIDATOR = (
+    Draft202012Validator(CLAUSE_JSON_SCHEMA) if Draft202012Validator is not None else None
+)
 
 # ---------------------------------------------------------------------------
 # Deterministic Task Rules (covering every task code in site/taxonomy.json)
@@ -1892,7 +1897,8 @@ def format_clause_bundle(
         "type_specific": type_specific,
         "clauses": normalized,
     }
-    _BUNDLE_VALIDATOR.validate(bundle)
+    if _BUNDLE_VALIDATOR is not None:
+        _BUNDLE_VALIDATOR.validate(bundle)
     return bundle
 
 
