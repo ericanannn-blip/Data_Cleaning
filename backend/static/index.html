@@ -4,9 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="保留原件，查看文件结构、拆解记忆、分类条款与人工审核依据。" />
-    <title>
-      DAT Lab · 文件工作台
-    </title>
+    <title>DAT Lab · 文件工作台</title>
     <link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="./static/styles.css" />
     <script src="./static/app.js" defer></script>
@@ -15,7 +13,7 @@
     <header class="topbar">
       <a class="brand" href="./" aria-label="DAT Lab 首页">
         <span class="brand-mark" aria-hidden="true">D</span>
-        DAT Lab
+        <span class="brand-name">DAT Lab</span>
       </a>
       <nav class="workspace-tabs" role="tablist" aria-label="工作区">
         <button id="tab-files" type="button" role="tab" aria-selected="true" aria-controls="workspace-files" tabindex="0">
@@ -39,6 +37,14 @@
         </button>
       </nav>
       <div class="topbar-actions">
+        <button id="open-command-palette" class="cmd-trigger" type="button" aria-label="快速跳转与命令" title="快速跳转 (⌘K / Ctrl+K)">
+          <span>搜索</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <button id="theme-toggle" class="icon-button theme-toggle" type="button" aria-label="切换明暗主题" title="切换明暗主题">
+          <span id="theme-toggle-icon" class="theme-toggle-icon" aria-hidden="true"></span>
+          <span id="theme-toggle-label" class="theme-toggle-label">自动</span>
+        </button>
         <span id="connection" class="connection">
           <span class="connection-dot"></span>
           <span id="connection-label">连接中</span>
@@ -52,6 +58,7 @@
       <div id="page-message" class="notice hidden" role="status" aria-live="polite"></div>
       <button id="open-authentication" class="text-button hidden" type="button">访问令牌</button>
       <div id="shared-intake" class="transfer-strip hidden" role="status" aria-live="polite">
+        <span id="compact-upload-ring" class="upload-ring" aria-hidden="true"></span>
         <span id="compact-upload-status">没有待上传文件</span>
         <div>
           <button id="pause-upload-compact" class="text-button hidden" type="button">暂停</button>
@@ -99,6 +106,10 @@
           </select>
         </div>
         <div id="list-error" class="notice hidden" role="alert"></div>
+        <div id="corpus-telemetry" class="corpus-telemetry hidden" aria-label="文件格式分布概览">
+          <div id="corpus-telemetry-bar" class="telemetry-bar" role="group" aria-label="格式占比条"></div>
+          <div id="corpus-telemetry-legend" class="telemetry-legend"></div>
+        </div>
         <div class="data-surface">
           <div id="empty-state" class="empty-state">
             <h2 id="empty-title">正在读取文件</h2>
@@ -274,6 +285,8 @@
               </div>
               <div id="review-preview-body" class="review-preview-body"></div>
             </section>
+
+            <div id="review-split-resizer" class="split-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览与条款栏宽度" tabindex="0"></div>
 
             <section class="data-surface review-pane review-clauses-pane" aria-labelledby="review-clauses-heading">
               <div class="panel-heading review-pane-header">
@@ -502,5 +515,26 @@
       </div>
       <div id="detail-body"></div>
     </dialog>
+
+    <dialog id="command-palette" class="command-palette" aria-labelledby="command-palette-title">
+      <h2 id="command-palette-title" class="visually-hidden">命令面板</h2>
+      <div class="command-palette-header">
+        <input id="command-palette-input" type="search" placeholder="跳转工作区、文件、规则或执行操作…" autocomplete="off" aria-label="输入命令或搜索" />
+        <kbd class="kbd-hint">ESC</kbd>
+      </div>
+      <ul id="command-palette-list" class="command-palette-list" role="listbox" aria-label="命令结果"></ul>
+      <div class="command-palette-footer">
+        <span><kbd>↑↓</kbd> 选择</span>
+        <span><kbd>Enter</kbd> 执行</span>
+        <span><kbd>Esc</kbd> 关闭</span>
+      </div>
+    </dialog>
+
+    <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+      <div class="global-drop-card">
+        <strong>释放以上传文件</strong>
+        <span>支持多文件与文件夹批量导入，原件保持完整留存</span>
+      </div>
+    </div>
   </body>
 </html>

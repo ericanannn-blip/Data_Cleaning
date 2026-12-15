@@ -13,9 +13,12 @@ const state = {
   disposeDetailPreview: null,
   recordsRequest: 0,
   recordsFilter: null,
+  selectedFileId: null,
+  selectedMemoryId: null,
   selectedRule: null,
   detailReturnFocus: null,
   uploadReturnFocus: null,
+  commandReturnFocus: null,
   nameMap: /* @__PURE__ */ Object.create(null),
   pauseRequested: false,
   progress: /* @__PURE__ */ new Map(),
@@ -24,6 +27,8 @@ const state = {
   transferTotal: 0,
   queueOccurrence: /* @__PURE__ */ new WeakMap(),
   workspace: "files",
+  theme: "auto",
+  initialized: false,
   schemaGroups: [],
   schemaGroup: null,
   schemaFiles: [],
@@ -33,6 +38,7 @@ const state = {
   schemaFilesRequest: 0,
   schemaDetailRequest: 0,
   taxonomy: null,
+  taxonomySearchCache: null,
   taxonomyFiles: [],
   taxonomyFilesTotal: 0,
   taxonomyRequest: 0,
@@ -72,9 +78,111 @@ function element(tag, className, text) {
   if (text !== void 0) node.textContent = text;
   return node;
 }
+function isRealDom() {
+  return typeof document.createDocumentFragment === "function" && typeof document.querySelector === "function";
+}
+function appendBatch(parent, nodes) {
+  if (!parent || !nodes || !nodes.length) return;
+  if (typeof document.createDocumentFragment === "function") {
+    const fragment = document.createDocumentFragment();
+    for (const node of nodes) fragment.append(node);
+    parent.append(fragment);
+  } else {
+    parent.append(...nodes);
+  }
+}
+function replaceBatch(parent, nodes) {
+  if (!parent) return;
+  if (!nodes || !nodes.length) {
+    parent.replaceChildren();
+    return;
+  }
+  if (typeof document.createDocumentFragment === "function") {
+    const fragment = document.createDocumentFragment();
+    for (const node of nodes) fragment.append(node);
+    parent.replaceChildren(fragment);
+  } else {
+    parent.replaceChildren(...nodes);
+  }
+}
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs = {}) {
+  if (typeof document.createElementNS !== "function") return null;
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (key === "style" || value === undefined || value === null) continue;
+    node.setAttribute(key, String(value));
+  }
+  return node;
+}
+function prefersReducedMotion() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    : false;
+}
+function runViewTransition(updateFn) {
+  if (
+    typeof document.startViewTransition === "function" &&
+    !prefersReducedMotion() &&
+    document.visibilityState !== "hidden"
+  ) {
+    try {
+      const transition = document.startViewTransition(updateFn);
+      transition?.finished?.catch?.(() => {});
+      return transition;
+    } catch {
+      updateFn();
+      return null;
+    }
+  }
+  updateFn();
+  return null;
+}
+const abortSlots = /* @__PURE__ */ new Map();
+function nextAbortSignal(slot) {
+  if (typeof AbortController !== "function") return void 0;
+  const previous = abortSlots.get(slot);
+  if (previous) previous.abort();
+  const controller = new AbortController();
+  abortSlots.set(slot, controller);
+  return controller.signal;
+}
+function abortSlot(slot) {
+  const previous = abortSlots.get(slot);
+  if (previous) {
+    previous.abort();
+    abortSlots.delete(slot);
+  }
+}
+function isAbortError(error) {
+  return Boolean(error && (error.name === "AbortError" || error.code === 20));
+}
+function buildSkeletonRows(count = 5, columns = 5) {
+  const rows = [];
+  for (let r = 0; r < count; r++) {
+    const tr = element("tr", "skeleton-row");
+    tr.setAttribute("aria-hidden", "true");
+    for (let c = 0; c < columns; c++) {
+      const td = element("td");
+      td.append(element("span", "skeleton-bar"));
+      tr.append(td);
+    }
+    rows.push(tr);
+  }
+  return rows;
+}
+function buildSkeletonCard(count = 3) {
+  const wrap = element("div", "doc-blocks");
+  wrap.setAttribute("aria-hidden", "true");
+  const total = Math.max(1, Math.min(count, 4));
+  for (let i = 0; i < total; i++) wrap.append(element("div", "skeleton-card"));
+  return wrap;
+}
 function notice(id, text, error = false) {
-  $(id).textContent = text;
-  $(id).className = `notice${error ? " error" : ""}${text ? "" : " hidden"}`;
+  const node = $(id);
+  if (!node) return;
+  node.textContent = text;
+  node.className = `notice${error ? " error" : ""}${text ? "" : " hidden"}`;
 }
 function uploadMessage(text, error = false) {
   notice("page-message", text, error);
@@ -93,15 +201,22 @@ function responseError(status, body) {
 async function request(path, options = {}) {
   const { timeout = 90000, ...init } = options;
   try {
+    let signal = init.signal;
+    if (signal && typeof AbortSignal?.any === "function" && typeof AbortSignal?.timeout === "function") {
+      signal = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+    } else if (!signal && typeof AbortSignal?.timeout === "function") {
+      signal = AbortSignal.timeout(timeout);
+    }
     const response = await fetch(applicationUrl(path), {
       ...init,
       headers: { ...authHeaders(), ...init.headers },
-      signal: init.signal || AbortSignal.timeout(timeout)
+      signal
     });
     if (!response.ok) throw responseError(response.status, await response.json().catch(() => null));
     connection(true);
     return response;
   } catch (error) {
+    if (isAbortError(error)) throw error;
     if (error instanceof TypeError || error.name === "TimeoutError") {
       connection(false);
       throw new Error(
@@ -134,11 +249,11 @@ function acknowledgedPart(part) {
 }
 function renderQueue() {
   const list = $("selected-files");
-  list.replaceChildren();
+  const nodes = [];
   state.queue.slice(0, 100).forEach((file, index) => {
     const item = element("li");
     const label = element("div", "queue-file", file.webkitRelativePath || file.name);
-    label.append(element("span", "queue-size", formatBytes(file.size)));
+    label.append(element("span", "queue-size tabular-num", formatBytes(file.size)));
     if (mappedName(file)) label.append(element("span", "queue-mapped", `原名：${mappedName(file)}`));
     if (queueError(file)) label.append(element("span", "queue-error", queueError(file)));
     const remove = element("button", "remove-file", "×");
@@ -150,12 +265,16 @@ function renderQueue() {
       renderQueue();
     });
     item.append(label, remove);
-    list.append(item);
+    nodes.push(item);
   });
-  if (state.queue.length > 100) list.append(element("li", "queue-more", `另有 ${state.queue.length - 100} 个文件；为保持流畅，仅预览前 100 个。`));
+  if (state.queue.length > 100) nodes.push(element("li", "queue-more", `另有 ${state.queue.length - 100} 个文件；为保持流畅，仅预览前 100 个。`));
+  replaceBatch(list, nodes);
   $("selection").classList.toggle("hidden", !state.queue.length);
   const valid = state.queue.filter((f) => !queueError(f));
-  if (!state.busy) $("compact-upload-status").textContent = state.queue.length ? `${state.queue.length} 个文件待上传 / 续传` : "没有待上传文件";
+  if (!state.busy) {
+    $("compact-upload-status").textContent = state.queue.length ? `${state.queue.length} 个文件待上传 / 续传` : "没有待上传文件";
+    updateUploadRing(0, false);
+  }
   $("selection-count").textContent = `已选 ${state.queue.length} 个 · ${formatBytes(valid.reduce((n, f) => n + f.size, 0))}`;
   $("upload-button").disabled = state.busy || !state.limits || !valid.length || (state.limits.authentication_required && !state.apiToken);
   $("upload-button").textContent = state.busy ? "上传中…" : "上传 / 继续 →";
@@ -198,19 +317,80 @@ async function importMapping(file) {
 function renderErrors(errors) {
   const visible = errors.slice(0, 100);
   for (const id of ["error-list", "upload-error-list"]) {
-    $(id).replaceChildren(...visible.map(({ original_name, error_message }) => element("li", "", `${original_name}：${error_message}`)));
-    if (visible.length < errors.length) $(id).append(element("li", "", `另有 ${errors.length - visible.length} 个文件需处理。`));
+    const nodes = visible.map(({ original_name, error_message }) => element("li", "", `${original_name}：${error_message}`));
+    if (visible.length < errors.length) nodes.push(element("li", "", `另有 ${errors.length - visible.length} 个文件需处理。`));
+    replaceBatch($(id), nodes);
   }
   $("upload-error-list").classList.toggle("hidden", !errors.length);
   $("batch-errors").classList.toggle("hidden", !errors.length);
 }
-function updateProgress() {
+const UPLOAD_RING_RADIUS = 7.5;
+const UPLOAD_RING_CIRCUMFERENCE = 2 * Math.PI * UPLOAD_RING_RADIUS;
+function updateUploadRing(percent, active) {
+  const host = $("compact-upload-ring");
+  if (!host || typeof document.createElementNS !== "function") return;
+  if (!active) {
+    host.classList.add("hidden");
+    if (host.children.length) host.replaceChildren();
+    host._ringFill = null;
+    return;
+  }
+  host.classList.remove("hidden");
+  if (!host._ringFill) {
+    const svg = svgEl("svg", { viewBox: "0 0 20 20", width: 18, height: 18, "aria-hidden": "true" });
+    const track = svgEl("circle", {
+      class: "upload-ring-track",
+      cx: 10,
+      cy: 10,
+      r: UPLOAD_RING_RADIUS,
+      fill: "none",
+      "stroke-width": 2.2
+    });
+    const fill = svgEl("circle", {
+      class: "upload-ring-fill",
+      cx: 10,
+      cy: 10,
+      r: UPLOAD_RING_RADIUS,
+      fill: "none",
+      "stroke-width": 2.4,
+      "stroke-linecap": "round",
+      "stroke-dasharray": UPLOAD_RING_CIRCUMFERENCE.toFixed(2)
+    });
+    svg.append(track, fill);
+    host.replaceChildren(svg);
+    host._ringFill = fill;
+  }
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  const offset = UPLOAD_RING_CIRCUMFERENCE * (1 - clamped / 100);
+  host._ringFill.setAttribute("stroke-dashoffset", offset.toFixed(2));
+}
+let progressRafId = null;
+function updateProgressNow() {
   const bytes = state.transferred;
   const percent = state.transferTotal ? Math.min(100, Math.round(bytes / state.transferTotal * 100)) : 0;
   $("progress-bar").value = percent;
   $("progress-label").textContent = `${state.pauseRequested ? "正在暂停" : "上传中"} · ${percent}% · ${formatBytes(bytes)} / ${formatBytes(state.transferTotal)}`;
   $("compact-upload-status").textContent = state.busy ? `${state.pauseRequested ? "正在暂停" : "上传中"} ${percent}% · ${state.active.size} 个文件处理中` : state.queue.length ? `${state.queue.length} 个文件待上传 / 续传` : "没有待上传文件";
-  $("active-uploads").replaceChildren(...[...state.active].map(([file, status]) => element("li", "", `${file.name} · ${status}`)));
+  updateUploadRing(percent, state.busy);
+  replaceBatch($("active-uploads"), [...state.active].map(([file, status]) => element("li", "", `${file.name} · ${status}`)));
+}
+function flushProgressUpdate() {
+  if (progressRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(progressRafId);
+    progressRafId = null;
+  }
+  updateProgressNow();
+}
+function updateProgress() {
+  if (typeof requestAnimationFrame !== "function") {
+    updateProgressNow();
+    return;
+  }
+  if (progressRafId !== null) return;
+  progressRafId = requestAnimationFrame(() => {
+    progressRafId = null;
+    updateProgressNow();
+  });
 }
 function setProgress(file, bytes) {
   state.transferred += bytes - (state.progress.get(file) || 0);
@@ -357,7 +537,7 @@ async function upload() {
   renderErrors([]);
   uploadMessage("");
   $("upload-progress").classList.remove("hidden");
-  updateProgress();
+  flushProgressUpdate();
   try {
     const created = await api("/batches", { method: "POST" });
     let next = 0;
@@ -386,10 +566,11 @@ async function upload() {
     state.active.clear();
     $("upload-progress").classList.add("hidden");
     renderErrors(errors);
-    updateProgress();
+    flushProgressUpdate();
     renderQueue();
   }
   if (saved.size) {
+    state.corpusCounts = null;
     await loadRecords();
     if (state.workspace === "structure") await loadSchemaGroups();
     if (state.workspace === "taxonomy") await loadTaxonomyFiles();
@@ -403,21 +584,121 @@ function isWorkbenchEnabled() {
   return state.limits?.memory_workbench === true;
 }
 function badge(file) {
-  let group = "";
-  if (["pdf", "json", "xml", "html", "sqlite", "docx", "xlsx", "pptx"].includes(file.detected_type))
-    group = "document";
-  if (["zip", "gzip", "bzip2", "xz", "zlib", "7z", "rar", "tar"].includes(
-    file.detected_type
-  ))
-    group = "archive";
-  if (["mp3", "mp4", "wav", "flac", "ogg", "webm", "mov", "mkv", "avi"].includes(file.detected_type))
-    group = "media";
-  if (file.confidence === "unknown") group = "unknown";
+  const group = telemetryCategory(file.detected_type, file.confidence);
   return element(
     "span",
     `type-badge ${group}`,
     file.detected_type.toUpperCase() + (file.confidence === "heuristic" ? " ≈" : "")
   );
+}
+function telemetryCategory(detectedType, confidence) {
+  const type = String(detectedType || "").toLowerCase();
+  if (confidence === "unknown" || type === "unknown" || !type) return "unknown";
+  if (["json", "jsonl", "csv", "tsv", "xml", "sqlite"].includes(type)) return "data";
+  if (["zip", "gzip", "bzip2", "xz", "zlib", "7z", "rar", "tar"].includes(type)) return "archive";
+  if (["png", "jpeg", "jpg", "gif", "webp", "bmp", "mp3", "mp4", "wav", "flac", "ogg", "webm", "mov", "mkv", "avi"].includes(type)) return "media";
+  return "document";
+}
+function ensureTypeFilterOption(type) {
+  const select = $("type-filter");
+  if (!select || type === "all") return;
+  if (!Array.from(select.options || []).some((option) => option.value === type)) {
+    const option = element("option", "", type.toUpperCase());
+    option.value = type;
+    select.append(option);
+  }
+}
+function renderCorpusTelemetry() {
+  const host = $("corpus-telemetry");
+  const bar = $("corpus-telemetry-bar");
+  const legend = $("corpus-telemetry-legend");
+  if (!host || !bar || !legend) return;
+  const filter = fileFilter();
+  const isUnfiltered = !filter.query && filter.type === "all" && filter.topic === "all";
+  let entries = null;
+  if (isUnfiltered || !state.corpusCounts) {
+    const counts = /* @__PURE__ */ new Map();
+    for (const file of state.records) {
+      const type = String(file.detected_type || "unknown").toLowerCase();
+      const prev = counts.get(type);
+      if (prev) {
+        prev.count += 1;
+      } else {
+        counts.set(type, { type, count: 1, category: telemetryCategory(type, file.confidence) });
+      }
+    }
+    entries = [...counts.values()].sort((a, b) => b.count - a.count || a.type.localeCompare(b.type));
+    if (isUnfiltered) state.corpusCounts = entries.length ? entries : null;
+  } else {
+    entries = state.corpusCounts;
+  }
+  if (!entries || !entries.length || (!state.records.length && filter.type === "all")) {
+    host.classList.add("hidden");
+    bar.replaceChildren();
+    legend.replaceChildren();
+    return;
+  }
+  const total = entries.reduce((sum, item) => sum + item.count, 0);
+  if (!total) {
+    host.classList.add("hidden");
+    return;
+  }
+  host.classList.remove("hidden");
+  const activeType = filter.type;
+  const barNodes = [];
+  const legendNodes = [];
+  const toggleTypeFilter = (type) => {
+    const next = activeType === type ? "all" : type;
+    ensureTypeFilterOption(next);
+    $("type-filter").value = next;
+    applyRecordTypeFilter();
+  };
+  for (const item of entries.slice(0, 8)) {
+    const pct = Math.max(1, Math.round(item.count / total * 100));
+    const pressed = activeType === item.type;
+    const labelText = item.type.toUpperCase();
+    const seg = element("button", `telemetry-segment telemetry-cat-${item.category}`);
+    seg.type = "button";
+    seg.setAttribute("aria-pressed", String(pressed));
+    seg.setAttribute("aria-label", `${labelText}：${item.count} 个 (${pct}%)，点击筛选`);
+    seg.title = `${labelText} · ${item.count} 个 (${pct}%)`;
+    if (seg.style) {
+      seg.style.setProperty?.("--seg-weight", String(item.count));
+    }
+    seg.addEventListener("click", () => toggleTypeFilter(item.type));
+    barNodes.push(seg);
+
+    const leg = element("button", "telemetry-legend-item");
+    leg.type = "button";
+    leg.setAttribute("aria-pressed", String(pressed));
+    leg.append(
+      element("span", `telemetry-swatch telemetry-cat-${item.category}`),
+      element("span", "", labelText),
+      element("span", "tabular-num", `${item.count} (${pct}%)`)
+    );
+    leg.addEventListener("click", () => toggleTypeFilter(item.type));
+    legendNodes.push(leg);
+  }
+  replaceBatch(bar, barNodes);
+  replaceBatch(legend, legendNodes);
+}
+function syncSelectedFileRows() {
+  const body = $("results-body");
+  if (!body) return;
+  for (const row of body.children) {
+    if (row.dataset?.fileId !== void 0) {
+      row.classList.toggle("is-selected", row.dataset.fileId === state.selectedFileId);
+    }
+  }
+}
+function syncSelectedMemoryRows() {
+  const body = $("memories-body");
+  if (!body) return;
+  for (const row of body.children) {
+    if (row.dataset?.memoryId !== void 0) {
+      row.classList.toggle("is-selected", row.dataset.memoryId === state.selectedMemoryId);
+    }
+  }
 }
 function fileFilter() {
   return { query: $("search").value.trim(), type: $("type-filter").value || "all",
@@ -438,9 +719,13 @@ function renderRecords() {
   $("search").placeholder = serverFilters ? "搜索文件名" : "搜索已加载文件名";
   $("search").setAttribute("aria-label", serverFilters ? "搜索全部文件名" : "搜索已加载文件名");
   $("type-filter").setAttribute("aria-label", serverFilters ? "文件格式" : "已加载文件的格式");
-  $("results-body").replaceChildren();
+  const maxVisibleSize = visible.reduce((max, file) => Math.max(max, Number(file.file_size) || 0), 0);
+  const canSvg = typeof document.createElementNS === "function";
+  const rows = [];
   for (const file of visible) {
     const row = element("tr");
+    row.dataset.fileId = file.id;
+    if (file.id === state.selectedFileId) row.classList.add("is-selected");
     const name = element("td", "filename");
     const label = element("span", "filename-text", file.original_name);
     label.title = file.original_name;
@@ -462,6 +747,18 @@ function renderRecords() {
     }
     const detected = element("td");
     detected.append(badge(file));
+    const sizeCell = element("td", "size-cell");
+    sizeCell.append(element("span", "size-text tabular-num", formatBytes(file.file_size)));
+    if (canSvg && maxVisibleSize > 0) {
+      const ratio = Math.log10((Number(file.file_size) || 0) + 1) / Math.log10(maxVisibleSize + 1);
+      const pct = Math.max(4, Math.min(100, Math.round(ratio * 100)));
+      const meter = element("span", "size-meter");
+      meter.setAttribute("aria-hidden", "true");
+      const svg = svgEl("svg", { viewBox: "0 0 100 3", preserveAspectRatio: "none" });
+      svg.append(svgEl("rect", { class: "size-meter-fill", x: 0, y: 0, width: pct, height: 3, rx: 1.5 }));
+      meter.append(svg);
+      sizeCell.append(meter);
+    }
     const status = element("td");
     status.append(element("span", `status${file.confidence === "signature" ? "" : " review"}`, file.confidence === "signature" ? "已识别" : file.confidence === "heuristic" ? "需复核" : "待识别"));
     const action = element("td");
@@ -474,9 +771,10 @@ function renderRecords() {
     });
     action.append(button);
     row.addEventListener("click", () => showDetails(file.id, button));
-    row.append(name, detected, element("td", "", formatBytes(file.file_size)), status, action);
-    $("results-body").append(row);
+    row.append(name, detected, sizeCell, status, action);
+    rows.push(row);
   }
+  replaceBatch($("results-body"), rows);
   $("table-wrapper").classList.toggle("hidden", !visible.length);
   $("empty-state").classList.toggle("hidden", !!visible.length);
   const filtered = !!filter.query || filter.type !== "all" || filter.topic !== "all";
@@ -484,37 +782,42 @@ function renderRecords() {
   $("empty-copy").textContent = filtered ? (serverFilters ? "换一个名称或格式再试。" : "可加载更多文件，或更换名称和格式。") : "点击右上角“上传文件”开始。";
   $("showing-count").textContent = serverFilters ? `已显示 ${state.records.length} / ${state.total} 个${filtered ? "匹配文件" : "文件"}` : `已加载 ${state.records.length} / 全部 ${state.total}，当前筛选显示 ${visible.length}`;
   $("load-more").classList.toggle("hidden", state.records.length >= state.total);
+  renderCorpusTelemetry();
 }
 async function loadRecords(append = false) {
   const token = ++state.recordsRequest, filter = fileFilter(), serverFilters = supportsServerFileFilters();
   const filterKey = serverFilters ? JSON.stringify(filter) : "local";
   append = append && state.recordsFilter === filterKey;
+  const signal = nextAbortSignal("records");
   state.loading = true;
   $("refresh-button").disabled = true;
   $("load-more").disabled = true;
   $("list-error").classList.add("hidden");
+  if (isRealDom() && !append && !state.records.length && !state.limits?.authentication_required) {
+    replaceBatch($("results-body"), buildSkeletonRows(5, 5));
+    $("table-wrapper").classList.remove("hidden");
+    $("empty-state").classList.add("hidden");
+  }
   try {
     const params = `limit=100&offset=${append ? state.records.length : 0}${serverFilters && filter.query ? `&q=${encodeURIComponent(filter.query)}` : ""}${serverFilters && filter.type !== "all" ? `&type=${encodeURIComponent(filter.type)}` : ""}${filter.topic !== "all" ? `&topic=${encodeURIComponent(filter.topic)}` : ""}${isWorkbenchEnabled() ? "&include_workbench=true" : ""}`;
-    const data = await api(`/files?${params}`);
+    const data = await api(`/files?${params}`, signal ? { signal } : void 0);
     if (token !== state.recordsRequest || (serverFilters && JSON.stringify(filter) !== JSON.stringify(fileFilter()))) return;
     state.records = append ? [...state.records, ...data.files] : data.files;
     state.recordsFilter = filterKey;
     state.total = data.total;
     $("record-count").textContent = data.total;
-    const select = $("type-filter");
     for (const type of new Set(state.records.map((file) => file.detected_type))) {
-      if (!Array.from(select.options || []).some((option) => option.value === type)) {
-        const option = element("option", "", type.toUpperCase());
-        option.value = type;
-        select.append(option);
-      }
+      ensureTypeFilterOption(type);
     }
     renderRecords();
   } catch (error) {
-    if (token !== state.recordsRequest) return;
+    if (isAbortError(error) || token !== state.recordsRequest) return;
     $("list-error").textContent = `${error.message} 点击“刷新”重试。`;
     $("list-error").classList.remove("hidden");
     if (!state.records.length) {
+      $("results-body").replaceChildren();
+      $("table-wrapper").classList.add("hidden");
+      $("empty-state").classList.remove("hidden");
       $("empty-title").textContent = "暂时无法读取文件";
       $("empty-copy").textContent = "已保存的原件不受影响。";
       $("showing-count").textContent = "读取失败";
@@ -533,7 +836,7 @@ function scheduleRecordSearch() {
   if (!supportsServerFileFilters()) { renderRecords(); return; }
   ++state.recordsRequest;
   $("load-more").disabled = true;
-  searchTimer = setTimeout(() => loadRecords(), 250);
+  searchTimer = setTimeout(() => loadRecords(), 220);
 }
 function applyRecordTypeFilter() {
   clearTimeout(searchTimer);
@@ -708,25 +1011,31 @@ function buildPreviewTable(headers, rows, terms = [], tableClass = "preview-tabl
   if (Array.isArray(headers) && headers.length) {
     const thead = element("thead");
     const tr = element("tr");
+    const thNodes = [];
     for (const h of headers) {
       const th = element("th");
       appendHighlightedText(th, h == null ? "" : String(h), terms);
-      tr.append(th);
+      thNodes.push(th);
     }
+    appendBatch(tr, thNodes);
     thead.append(tr);
     table.append(thead);
   }
   const tbody = element("tbody");
+  const trNodes = [];
   for (const row of rows || []) {
     const tr = element("tr");
     const cells = Array.isArray(row) ? row : [row];
+    const tdNodes = [];
     for (const cell of cells) {
       const td = element("td");
       appendHighlightedText(td, cell == null ? "" : String(cell), terms);
-      tr.append(td);
+      tdNodes.push(td);
     }
-    tbody.append(tr);
+    appendBatch(tr, tdNodes);
+    trNodes.push(tr);
   }
+  appendBatch(tbody, trNodes);
   table.append(tbody);
   wrap.append(table);
   return wrap;
@@ -737,6 +1046,7 @@ function buildConversationCards(messages = [], terms = []) {
     list.append(element("p", "workspace-status", "暂无可展示的对话消息。"));
     return list;
   }
+  const cards = [];
   for (const msg of messages) {
     const role = String(msg?.role || msg?.author || "message").toLowerCase();
     const card = element("article", `conversation-card role-${role === "user" ? "user" : role === "assistant" ? "assistant" : "other"}`);
@@ -747,9 +1057,33 @@ function buildConversationCards(messages = [], terms = []) {
     const contentText = typeof msg === "string" ? msg : (msg?.text ?? msg?.content ?? JSON.stringify(msg));
     appendHighlightedText(body, contentText, terms);
     card.append(header, body);
-    list.append(card);
+    cards.push(card);
   }
+  appendBatch(list, cards);
   return list;
+}
+function wireRichTabListKeys(tabs, selectIndex) {
+  tabs.addEventListener("keydown", (event) => {
+    const count = tabs.children.length;
+    if (!count) return;
+    let current = 0;
+    for (let i = 0; i < count; i++) {
+      if (tabs.children[i].getAttribute("aria-selected") === "true") {
+        current = i;
+        break;
+      }
+    }
+    let next = null;
+    if (event.key === "ArrowRight") next = (current + 1) % count;
+    else if (event.key === "ArrowLeft") next = (current + count - 1) % count;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = count - 1;
+    if (next !== null) {
+      event.preventDefault();
+      selectIndex(next);
+      tabs.children[next]?.focus?.();
+    }
+  });
 }
 function renderRichPreview(container, data, options = {}) {
   const { fileId = "", fileName = "", highlightTerms = [], isCurrent = () => true, onOpenMemories = null } = options;
@@ -790,17 +1124,19 @@ function renderRichPreview(container, data, options = {}) {
 
   if (kind === "document") {
     const blocksWrap = element("div", "doc-blocks");
+    const blockNodes = [];
     for (const block of sp.blocks || []) {
       const bType = block?.type || "paragraph";
       const node = element(bType === "heading" ? "h4" : "p", bType === "heading" ? "doc-heading" : "doc-paragraph");
       appendHighlightedText(node, block?.text ?? "", terms);
-      blocksWrap.append(node);
+      blockNodes.push(node);
     }
     if (!sp.blocks?.length && sp.text) {
       const p = element("p", "doc-paragraph");
       appendHighlightedText(p, sp.text, terms);
-      blocksWrap.append(p);
+      blockNodes.push(p);
     }
+    appendBatch(blocksWrap, blockNodes);
     if (blocksWrap.children.length) root.append(blocksWrap);
     for (const tbl of sp.tables || []) {
       root.append(buildPreviewTable(tbl.headers || [], tbl.rows || [], terms));
@@ -811,21 +1147,32 @@ function renderRichPreview(container, data, options = {}) {
       root.append(element("p", "workspace-status", "表格为空或未提取到工作表。"));
     } else {
       const tabs = element("div", "rich-preview-tabs");
+      tabs.setAttribute("role", "tablist");
+      tabs.setAttribute("aria-label", "工作表切换");
       const meta = element("p", "workspace-status");
       const sheetHost = element("div");
       const showSheet = (idx) => {
         const sheet = sheets[idx] || sheets[0];
-        for (let i = 0; i < tabs.children.length; i++) tabs.children[i].setAttribute("aria-selected", String(i === idx));
+        for (let i = 0; i < tabs.children.length; i++) {
+          const active = i === idx;
+          tabs.children[i].setAttribute("aria-selected", String(active));
+          tabs.children[i].tabIndex = active ? 0 : -1;
+        }
         meta.textContent = `工作表：${sheet.name || `Sheet ${idx + 1}`} · 共 ${sheet.total_rows ?? sheet.rows?.length ?? 0} 行 × ${sheet.total_cols ?? sheet.headers?.length ?? 0} 列`;
         sheetHost.replaceChildren(buildPreviewTable(sheet.headers || [], sheet.rows || [], terms));
       };
+      const tabButtons = [];
       sheets.forEach((sheet, idx) => {
         const btn = element("button", "rich-tab-btn", sheet.name || `Sheet ${idx + 1}`);
         btn.type = "button";
+        btn.setAttribute("role", "tab");
         btn.setAttribute("aria-selected", String(idx === 0));
+        btn.tabIndex = idx === 0 ? 0 : -1;
         btn.addEventListener("click", () => showSheet(idx));
-        tabs.append(btn);
+        tabButtons.push(btn);
       });
+      appendBatch(tabs, tabButtons);
+      wireRichTabListKeys(tabs, showSheet);
       root.append(tabs, meta, sheetHost);
       showSheet(0);
     }
@@ -834,6 +1181,7 @@ function renderRichPreview(container, data, options = {}) {
     if (!slides.length) {
       root.append(element("p", "workspace-status", "未提取到幻灯片内容。"));
     } else {
+      const slideNodes = [];
       for (const slide of slides) {
         const card = element("article", "slide-card");
         const heading = element("h4", "", `第 ${slide.slide_number ?? ""} 页${slide.title ? ` · ${slide.title}` : ""}`);
@@ -848,29 +1196,38 @@ function renderRichPreview(container, data, options = {}) {
           appendHighlightedText(notes, `备注：${slide.notes}`, terms);
           card.append(notes);
         }
-        root.append(card);
+        slideNodes.push(card);
       }
+      appendBatch(root, slideNodes);
     }
   } else if (kind === "pdf") {
     const tabs = element("div", "rich-preview-tabs");
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "PDF 预览方式");
     const pdfBtn = element("button", "rich-tab-btn", "PDF 页面预览");
     pdfBtn.type = "button";
+    pdfBtn.setAttribute("role", "tab");
     pdfBtn.setAttribute("aria-selected", "true");
+    pdfBtn.tabIndex = 0;
     const ocrBtn = element("button", "rich-tab-btn", `提取 / OCR 文本 (${(sp.pages_preview || []).length} 页)`);
     ocrBtn.type = "button";
+    ocrBtn.setAttribute("role", "tab");
     ocrBtn.setAttribute("aria-selected", "false");
+    ocrBtn.tabIndex = -1;
     tabs.append(pdfBtn, ocrBtn);
     const pdfHost = element("div");
     const ocrHost = element("div", "doc-blocks");
     ocrHost.hidden = true;
+    const pageCards = [];
     for (const page of sp.pages_preview || []) {
       const card = element("article", "slide-card");
       card.append(element("strong", "", `第 ${page.page ?? "?"} 页${page.source ? ` · ${page.source}` : ""}`));
       const p = element("p", "doc-paragraph");
       appendHighlightedText(p, page.text || "", terms);
       card.append(p);
-      ocrHost.append(card);
+      pageCards.push(card);
     }
+    appendBatch(ocrHost, pageCards);
     if (!ocrHost.children.length) ocrHost.append(element("p", "workspace-status", "未提取到 PDF 文本或 OCR 内容。"));
     const loadPdfFrame = async () => {
       if (navigator.pdfViewerEnabled === false) {
@@ -890,27 +1247,27 @@ function renderRichPreview(container, data, options = {}) {
         if (isCurrent()) pdfHost.replaceChildren(element("p", "preview-status", `PDF 预览加载失败：${err.message}`));
       }
     };
-    pdfBtn.addEventListener("click", () => {
-      pdfBtn.setAttribute("aria-selected", "true");
-      ocrBtn.setAttribute("aria-selected", "false");
-      pdfHost.hidden = false;
-      ocrHost.hidden = true;
-    });
-    ocrBtn.addEventListener("click", () => {
-      pdfBtn.setAttribute("aria-selected", "false");
-      ocrBtn.setAttribute("aria-selected", "true");
-      pdfHost.hidden = true;
-      ocrHost.hidden = false;
-    });
+    const showPdfTab = (index) => {
+      const showPdf = index === 0;
+      pdfBtn.setAttribute("aria-selected", String(showPdf));
+      pdfBtn.tabIndex = showPdf ? 0 : -1;
+      ocrBtn.setAttribute("aria-selected", String(!showPdf));
+      ocrBtn.tabIndex = showPdf ? -1 : 0;
+      pdfHost.hidden = !showPdf;
+      ocrHost.hidden = showPdf;
+    };
+    pdfBtn.addEventListener("click", () => showPdfTab(0));
+    ocrBtn.addEventListener("click", () => showPdfTab(1));
+    wireRichTabListKeys(tabs, showPdfTab);
     root.append(tabs, pdfHost, ocrHost);
     loadPdfFrame();
   } else if (kind === "image") {
     const imgHost = element("div");
     const metaPills = element("div", "pill-row");
     if (sp.subtype) metaPills.append(element("span", "pill", `图片子类型：${sp.subtype}`));
-    if (sp.width && sp.height) metaPills.append(element("span", "pill", `${sp.width} × ${sp.height}`));
+    if (sp.width && sp.height) metaPills.append(element("span", "pill tabular-num", `${sp.width} × ${sp.height}`));
     if (sp.phash) metaPills.append(element("span", "pill mono", `pHash: ${sp.phash}`));
-    if (sp.ocr_confidence != null) metaPills.append(element("span", "pill", `OCR 置信度：${sp.ocr_confidence}`));
+    if (sp.ocr_confidence != null) metaPills.append(element("span", "pill tabular-num", `OCR 置信度：${sp.ocr_confidence}`));
     if (metaPills.children.length) root.append(metaPills);
     root.append(imgHost);
     if (mediaUrl) {
@@ -954,7 +1311,7 @@ function renderRichPreview(container, data, options = {}) {
   } else if (kind === "json_memory") {
     const info = element("div", "pill-row");
     if (sp.source_format) info.append(element("span", "pill", `格式：${sourceFormatLabels[sp.source_format] || sp.source_format}`));
-    if (sp.item_count != null) info.append(element("span", "pill", `拆解记忆条目：${sp.item_count} 条`));
+    if (sp.item_count != null) info.append(element("span", "pill tabular-num", `拆解记忆条目：${sp.item_count} 条`));
     root.append(info);
     if (fileId && typeof onOpenMemories === "function") {
       const jump = element("button", "button button-secondary", "在「记忆条目」中查看全部子条目");
@@ -999,6 +1356,7 @@ function renderRichPreview(container, data, options = {}) {
     const entries = Array.isArray(sp.entries) ? sp.entries : [];
     root.append(element("p", "workspace-status", `压缩包安全目录树 · 共 ${sp.total_entries ?? entries.length} 项（仅列举元数据，不解压执行）`));
     const tree = element("div", "archive-tree");
+    const entryNodes = [];
     for (const entry of entries) {
       const itemPath = String(entry?.path || entry?.name || entry || "");
       const depth = Math.max(0, itemPath.split("/").filter(Boolean).length - 1);
@@ -1006,15 +1364,30 @@ function renderRichPreview(container, data, options = {}) {
       const nameNode = element("span");
       appendHighlightedText(nameNode, `${"  ".repeat(depth)}${itemPath}`, terms);
       const sizeText = entry?.size != null ? `${formatBytes(entry.size)}${entry.compressed_size != null ? ` (压缩 ${formatBytes(entry.compressed_size)})` : ""}` : "";
-      row.append(nameNode, element("span", "workspace-status", sizeText));
-      tree.append(row);
+      row.append(nameNode, element("span", "workspace-status tabular-num", sizeText));
+      entryNodes.push(row);
     }
+    appendBatch(tree, entryNodes);
     root.append(tree);
   } else if (kind === "hex") {
     const stats = element("div", "pill-row");
-    if (sp.entropy != null) stats.append(element("span", "pill", `信息熵：${sp.entropy}`));
-    if (sp.printable_ratio != null) stats.append(element("span", "pill", `可打印比例：${Math.round(sp.printable_ratio * 100)}%`));
-    if (sp.file_size != null) stats.append(element("span", "pill", `总大小：${formatBytes(sp.file_size)}`));
+    if (sp.entropy != null) {
+      const entPill = element("span", "pill entropy-pill");
+      entPill.append(element("span", "tabular-num", `信息熵：${sp.entropy}`));
+      if (typeof document.createElementNS === "function") {
+        const entVal = Math.max(0, Math.min(8, Number(sp.entropy) || 0));
+        const level = entVal >= 7 ? "high" : entVal >= 4.5 ? "mid" : "low";
+        const meter = element("span", "entropy-meter");
+        meter.setAttribute("aria-hidden", "true");
+        const svg = svgEl("svg", { viewBox: "0 0 100 3", width: 48, height: 3, preserveAspectRatio: "none" });
+        svg.append(svgEl("rect", { class: `entropy-meter-fill ${level}`, x: 0, y: 0, width: Math.max(4, Math.round(entVal / 8 * 100)), height: 3, rx: 1.5 }));
+        meter.append(svg);
+        entPill.append(meter);
+      }
+      stats.append(entPill);
+    }
+    if (sp.printable_ratio != null) stats.append(element("span", "pill tabular-num", `可打印比例：${Math.round(sp.printable_ratio * 100)}%`));
+    if (sp.file_size != null) stats.append(element("span", "pill tabular-num", `总大小：${formatBytes(sp.file_size)}`));
     if (stats.children.length) root.append(stats);
     const hexRows = (sp.rows || sp.lines || []).map((r) => Array.isArray(r) ? r : [r.offset || "", r.hex || "", r.ascii || ""]);
     if (hexRows.length) {
@@ -1418,14 +1791,17 @@ async function showDetails(id, trigger = document.activeElement) {
   state.disposeDetailPreview?.();
   state.disposeDetailPreview = null;
   const token = ++state.detailToken;
+  const signal = nextAbortSignal("detail");
+  state.selectedFileId = id;
+  syncSelectedFileRows();
   state.detailReturnFocus = trigger;
   $("detail-title").textContent = "文件详情";
-  $("detail-body").replaceChildren(element("p", "dialog-message", "正在读取…"));
+  $("detail-body").replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取…"));
   if (!$("detail-dialog").open) $("detail-dialog").showModal();
   const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
   const path = `/files/${encodeURIComponent(id)}`;
   try {
-    const file = await api(isWorkbenchEnabled() ? `${path}?include_workbench=true` : path);
+    const file = await api(isWorkbenchEnabled() ? `${path}?include_workbench=true` : path, signal ? { signal } : void 0);
     if (!isCurrent()) return;
     $("detail-title").textContent = file.original_name;
     const target = $("detail-body");
@@ -1468,13 +1844,14 @@ async function showDetails(id, trigger = document.activeElement) {
     const loadAnalysis = async (runAgain = false) => {
       refresh.disabled = true;
       reprocess.disabled = true;
-      analysisPanel.replaceChildren(element("p", "detail-notice", runAgain ? "正在重新分析…" : "正在读取分析…"));
+      analysisPanel.replaceChildren(isRealDom() ? buildSkeletonCard(3) : element("p", "detail-notice", runAgain ? "正在重新分析…" : "正在读取分析…"));
       let hasAnalysis = false;
       try {
-        const reading = runAgain ? await api(`${path}/reprocess`, { method: "POST" }) : await api(`${path}/analysis`);
+        const reading = runAgain ? await api(`${path}/reprocess`, { method: "POST" }) : await api(`${path}/analysis`, signal ? { signal } : void 0);
         hasAnalysis = Boolean(reading?.analysis);
         if (isCurrent()) renderFileAnalysis(analysisPanel, file, reading);
       } catch (error) {
+        if (isAbortError(error)) return;
         if (isCurrent()) analysisPanel.replaceChildren(element("p", "detail-notice", `分析读取失败：${error.message}`));
       } finally {
         refresh.disabled = false;
@@ -1482,7 +1859,7 @@ async function showDetails(id, trigger = document.activeElement) {
       }
       if (isWorkbenchEnabled() && isCurrent()) {
         try {
-          const clauseData = await api(`${path}/clauses`);
+          const clauseData = await api(`${path}/clauses`, signal ? { signal } : void 0);
           if (isCurrent()) {
             const list = clauseData.clauses || [...(clauseData.universal || []), ...(clauseData.type_specific || [])];
             const clsSummary = clauseData.classification_summary || buildClassificationSummaryFromClauses(list, hasAnalysis);
@@ -1505,7 +1882,8 @@ async function showDetails(id, trigger = document.activeElement) {
             }));
             clausesPanel.replaceChildren(renderClauseSummaryList(list, { onOpenReview: openReview }));
           }
-        } catch {
+        } catch (error) {
+          if (isAbortError(error)) return;
           if (isCurrent()) {
             classificationPanel.replaceChildren(renderClassificationOverview(buildClassificationSummaryFromClauses([], hasAnalysis)));
           }
@@ -1522,6 +1900,7 @@ async function showDetails(id, trigger = document.activeElement) {
     target.append(analysisPanel);
     await loadAnalysis();
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.detailToken && $("detail-dialog").open) $("detail-body").replaceChildren(element("p", "dialog-message", error.message));
   }
 }
@@ -1547,17 +1926,23 @@ function rememberedWorkspace() {
 }
 async function switchWorkspace(mode, { load = true, focus = false } = {}) {
   if (!workspaceModes.includes(mode)) mode = "files";
-  if (state.workspace === "review" && mode !== "review") {
+  const previousWorkspace = state.workspace;
+  if (previousWorkspace === "review" && mode !== "review") {
     state.disposeReviewPreview?.();
     state.disposeReviewPreview = null;
   }
   state.workspace = mode;
-  for (const value of workspaceModes) {
-    const selected = value === mode, tab = $(`tab-${value}`), panel = $(`workspace-${value}`);
-    tab.setAttribute("aria-selected", String(selected));
-    tab.tabIndex = selected ? 0 : -1;
-    panel.hidden = !selected;
-  }
+  const applyDom = () => {
+    for (const value of workspaceModes) {
+      const selected = value === mode, tab = $(`tab-${value}`), panel = $(`workspace-${value}`);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      tab.classList.toggle("is-active-tab", selected);
+      panel.hidden = !selected;
+    }
+  };
+  if (state.initialized && previousWorkspace !== mode) runViewTransition(applyDom);
+  else applyDom();
   try {
     localStorage.setItem(workspacePreferenceKey, mode);
   } catch {
@@ -1600,25 +1985,27 @@ function groupKey(group) {
 function renderSchemaGroups() {
   const query = $("schema-group-search").value.trim().toLocaleLowerCase();
   const groups = state.schemaGroups.filter((group) => `${group.detected_types?.join(" ") || group.detected_type} ${group.schema_fingerprint || ""}`.toLocaleLowerCase().includes(query));
-  $("schema-group-list").replaceChildren();
+  const nodes = [];
   for (const group of groups) {
     const button = element("button", "schema-group");
     button.type = "button";
     button.dataset.groupKey = groupKey(group);
     const selected = state.schemaGroup && groupKey(group) === groupKey(state.schemaGroup);
     button.setAttribute("aria-pressed", String(!!selected));
-    button.append(element("strong", "", (group.detected_types?.join(" / ") || group.detected_type || "unknown").toUpperCase()), element("span", "", `${group.file_count} 个`));
+    button.append(element("strong", "", (group.detected_types?.join(" / ") || group.detected_type || "unknown").toUpperCase()), element("span", "tabular-num", `${group.file_count} 个`));
     button.addEventListener("click", () => selectSchemaGroup(group));
-    $("schema-group-list").append(button);
+    nodes.push(button);
   }
-  if (!groups.length && state.schemaGroups.length) $("schema-group-list").append(element("p", "workspace-status", "没有匹配的结构分组，请更换关键词。"));
+  if (!groups.length && state.schemaGroups.length) nodes.push(element("p", "workspace-status", "没有匹配的结构分组，请更换关键词。"));
+  replaceBatch($("schema-group-list"), nodes);
 }
 async function loadSchemaGroups() {
   const token = ++state.schemaGroupsRequest;
+  const signal = nextAbortSignal("schemaGroups");
   $("schema-groups-status").textContent = "正在读取真实文件的结构分组…";
   $("refresh-schemas").disabled = true;
   try {
-    const data = await api("/schemas");
+    const data = await api("/schemas", signal ? { signal } : void 0);
     if (token !== state.schemaGroupsRequest || state.workspace !== "structure") return;
     state.schemaGroups = Array.isArray(data.schemas) ? data.schemas : [];
     $("schema-group-count").textContent = `${state.schemaGroups.length} 组`;
@@ -1641,6 +2028,7 @@ async function loadSchemaGroups() {
       $("schema-inspector").replaceChildren(element("p", "workspace-status", "上传文件后可查看结构与筛选依据。"));
     }
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.schemaGroupsRequest && state.workspace === "structure") $("schema-groups-status").textContent = `加载失败：${error.message} 可点击“刷新 Schema”重试。`;
   } finally {
     if (token === state.schemaGroupsRequest) $("refresh-schemas").disabled = false;
@@ -1655,19 +2043,20 @@ async function selectSchemaGroup(group) {
   for (const button of $("schema-group-list").children) button.setAttribute("aria-pressed", String(button.dataset.groupKey === groupKey(group)));
   $("schema-file-list").replaceChildren();
   $("schema-files-more").classList.add("hidden");
-  $("schema-inspector").replaceChildren(element("p", "workspace-status", "正在加载关联文件…"));
+  $("schema-inspector").replaceChildren(isRealDom() ? buildSkeletonCard(4) : element("p", "workspace-status", "正在加载关联文件…"));
   await loadSchemaFiles();
 }
 async function loadSchemaFiles(append = false) {
   const group = state.schemaGroup;
   if (!group) return;
   const token = ++state.schemaFilesRequest, key = groupKey(group);
+  const signal = nextAbortSignal("schemaFiles");
   $("schema-files-status").textContent = "正在筛选关联文件…";
   $("schema-files-more").disabled = true;
   try {
     const fallback = group.schema_fingerprint ? `schema=${encodeURIComponent(group.schema_fingerprint)}` : `type=${encodeURIComponent(group.detected_type)}`;
     const filter = typeof group.filter_url === "string" && group.filter_url.startsWith("/files?") ? group.filter_url : `/files?${fallback}`;
-    const data = await api(`${filter}&limit=100&offset=${append ? state.schemaFiles.length : 0}`);
+    const data = await api(`${filter}&limit=100&offset=${append ? state.schemaFiles.length : 0}`, signal ? { signal } : void 0);
     if (token !== state.schemaFilesRequest || state.workspace !== "structure" || !state.schemaGroup || groupKey(state.schemaGroup) !== key) return;
     state.schemaFiles = append ? [...state.schemaFiles, ...data.files] : data.files;
     state.schemaFilesTotal = data.total;
@@ -1677,6 +2066,7 @@ async function loadSchemaFiles(append = false) {
     if (!append && state.schemaFiles.length) await inspectSchemaFile(state.schemaFiles.find((file) => file.id === state.schemaFileId) || state.schemaFiles[0]);
     if (!state.schemaFiles.length) $("schema-inspector").replaceChildren(element("p", "workspace-status", "这个分组暂时没有关联文件。请刷新分组。"));
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.schemaFilesRequest && state.workspace === "structure") {
       $("schema-files-status").textContent = `加载失败：${error.message} 重新选择分组可重试。`;
       if (!append) $("schema-inspector").replaceChildren(element("p", "workspace-status", "无法读取这个分组的文件。"));
@@ -1686,16 +2076,17 @@ async function loadSchemaFiles(append = false) {
   }
 }
 function renderSchemaFiles() {
-  $("schema-file-list").replaceChildren();
+  const nodes = [];
   for (const file of state.schemaFiles) {
     const button = element("button", "schema-file");
     button.type = "button";
     button.dataset.fileId = file.id;
     button.setAttribute("aria-pressed", String(file.id === state.schemaFileId));
-    button.append(element("span", "", file.original_name), element("small", "", `${formatBytes(file.file_size)} · ${file.detected_type}`));
+    button.append(element("span", "", file.original_name), element("small", "tabular-num", `${formatBytes(file.file_size)} · ${file.detected_type}`));
     button.addEventListener("click", () => inspectSchemaFile(file));
-    $("schema-file-list").append(button);
+    nodes.push(button);
   }
+  replaceBatch($("schema-file-list"), nodes);
   $("schema-files-more").classList.toggle("hidden", state.schemaFiles.length >= state.schemaFilesTotal);
 }
 function schemaType(schema) {
@@ -1756,11 +2147,12 @@ function evidenceText(evidence) {
 }
 async function inspectSchemaFile(file) {
   const token = ++state.schemaDetailRequest;
+  const signal = nextAbortSignal("schemaDetail");
   state.schemaFileId = file.id;
   for (const button of $("schema-file-list").children) button.setAttribute("aria-pressed", String(button.dataset.fileId === file.id));
-  $("schema-inspector").replaceChildren(element("p", "workspace-status", "正在读取该文件的 Schema 与证据…"));
+  $("schema-inspector").replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "workspace-status", "正在读取该文件的 Schema 与证据…"));
   try {
-    const data = await api(`/files/${encodeURIComponent(file.id)}/schemas`);
+    const data = await api(`/files/${encodeURIComponent(file.id)}/schemas`, signal ? { signal } : void 0);
     if (token !== state.schemaDetailRequest || state.workspace !== "structure") return;
     const section = $("schema-inspector");
     section.replaceChildren();
@@ -1793,6 +2185,7 @@ async function inspectSchemaFile(file) {
     advanced.append(element("summary", "", "高级：原始 Schema 与证据 JSON"), element("pre", "schema-json", JSON.stringify(data, null, 2)));
     section.append(actions, feedback, advanced);
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.schemaDetailRequest && state.workspace === "structure") $("schema-inspector").replaceChildren(element("p", "workspace-status", `读取失败：${error.message} 请再次选择此文件。`));
   }
 }
@@ -1886,39 +2279,74 @@ async function triggerSchemaInduction(feedbackId = "taxonomy-induce-feedback") {
     for (const btn of buttons) btn.disabled = false;
   }
 }
+function getIndexedTaxonomyEntries() {
+  const workbench = isWorkbenchEnabled();
+  const cache = state.taxonomySearchCache;
+  if (workbench) {
+    const topicRef = state.inducedSchemas?.topic || null;
+    const taskRef = state.inducedSchemas?.task || null;
+    if (cache && cache.workbench === true && cache.topicRef === topicRef && cache.taskRef === taskRef) {
+      return cache.entries;
+    }
+    const topicCats = topicRef?.categories || [];
+    const taskCats = taskRef?.categories || [];
+    const entries = [
+      ...topicCats.map((cat) => ({
+        kind: "topics",
+        code: cat.code,
+        rule: cat,
+        key: `topics:${cat.code}`,
+        searchText: `${cat.code} ${JSON.stringify(cat)}`.toLocaleLowerCase()
+      })),
+      ...taskCats.map((cat) => ({
+        kind: "tasks",
+        code: cat.code,
+        rule: cat,
+        key: `tasks:${cat.code}`,
+        searchText: `${cat.code} ${JSON.stringify(cat)}`.toLocaleLowerCase()
+      }))
+    ];
+    state.taxonomySearchCache = { workbench: true, topicRef, taskRef, taxonomyRef: null, entries };
+    return entries;
+  }
+  const taxonomyRef = state.taxonomy;
+  if (!taxonomyRef) return null;
+  if (cache && cache.workbench === false && cache.taxonomyRef === taxonomyRef) {
+    return cache.entries;
+  }
+  const entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomyRef[kind] || {}).map(([code, rule]) => ({
+    kind,
+    code,
+    rule,
+    key: `${kind}:${code}`,
+    searchText: `${code} ${JSON.stringify(rule)}`.toLocaleLowerCase()
+  })));
+  state.taxonomySearchCache = { workbench: false, topicRef: null, taskRef: null, taxonomyRef, entries };
+  return entries;
+}
 function renderTaxonomy() {
   const query = $("taxonomy-search").value.trim().toLocaleLowerCase(), axis = $("taxonomy-axis").value;
-  let entries = [];
-  if (isWorkbenchEnabled()) {
-    const topicCats = state.inducedSchemas?.topic?.categories || [];
-    const taskCats = state.inducedSchemas?.task?.categories || [];
-    entries = [
-      ...topicCats.map((cat) => ({ kind: "topics", code: cat.code, rule: cat, key: `topics:${cat.code}` })),
-      ...taskCats.map((cat) => ({ kind: "tasks", code: cat.code, rule: cat, key: `tasks:${cat.code}` }))
-    ];
-    renderInducedPassesSummary();
-  } else {
-    const taxonomy = state.taxonomy;
-    if (!taxonomy) return;
-    entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomy[kind] || {}).map(([code, rule]) => ({ kind, code, rule, key: `${kind}:${code}` })));
-  }
-  const visible = entries.filter(({ kind, code, rule }) => (axis === "all" || axis === kind) && `${code} ${JSON.stringify(rule)}`.toLocaleLowerCase().includes(query));
+  const entries = getIndexedTaxonomyEntries();
+  if (isWorkbenchEnabled()) renderInducedPassesSummary();
+  if (!entries) return;
+  const visible = entries.filter(({ kind, searchText }) => (axis === "all" || axis === kind) && (!query || searchText.includes(query)));
   if (!visible.some((entry) => entry.key === state.selectedRule)) state.selectedRule = visible[0]?.key || null;
-  $("taxonomy-cards").replaceChildren();
+  const nodes = [];
   for (const { kind, code, rule, key } of visible) {
     const button = element("button", "taxonomy-rule");
     button.type = "button";
     button.dataset.ruleKey = key;
     button.setAttribute("aria-pressed", String(key === state.selectedRule));
     const countSuffix = rule.assigned_count != null ? ` · ${rule.assigned_count} 项` : "";
-    button.append(element("span", "", rule.label_zh || code), element("span", "", `${kind === "topics" ? "主题" : "任务"}${countSuffix}`));
+    button.append(element("span", "", rule.label_zh || code), element("span", "tabular-num", `${kind === "topics" ? "主题" : "任务"}${countSuffix}`));
     button.addEventListener("click", () => {
       state.selectedRule = key;
       for (const item of $("taxonomy-cards").children) item.setAttribute("aria-pressed", String(item.dataset.ruleKey === key));
       renderTaxonomyRule(visible.find((entry) => entry.key === key));
     });
-    $("taxonomy-cards").append(button);
+    nodes.push(button);
   }
+  replaceBatch($("taxonomy-cards"), nodes);
   $("taxonomy-status").textContent = visible.length
     ? `${visible.length} 个新 Schema 类目`
     : (isWorkbenchEnabled() ? "尚未生成新 Schema，请先点击上方“运行 3 轮筛选生成新 Schema”。" : "没有匹配的规则");
@@ -1971,25 +2399,29 @@ function renderTaxonomyRule(selected) {
 }
 async function loadTaxonomy() {
   const token = ++state.taxonomyRequest;
+  const signal = nextAbortSignal("taxonomy");
   $("taxonomy-status").textContent = isWorkbenchEnabled() ? "正在读取 3 轮程序筛选生成的 Schema…" : "正在读取设计 Schema 的分类词表…";
   $("refresh-taxonomy").disabled = true;
   try {
     if (isWorkbenchEnabled()) {
-      const data = await api("/schemas/classification");
+      const data = await api("/schemas/classification", signal ? { signal } : void 0);
       if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
       state.inducedSchemas = { topic: data?.topic || null, task: data?.task || null };
+      state.taxonomySearchCache = null;
       const ver = state.inducedSchemas.topic?.schema_version || state.inducedSchemas.task?.schema_version || "待生成";
       $("taxonomy-version").textContent = ver;
       populateOverrideCodes();
       renderTaxonomy();
     } else {
-      const data = await api("/taxonomy");
+      const data = await api("/taxonomy", signal ? { signal } : void 0);
       if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
       state.taxonomy = data;
+      state.taxonomySearchCache = null;
       $("taxonomy-version").textContent = `v${data.reference?.version || "未声明"}`;
       renderTaxonomy();
     }
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.taxonomyRequest && state.workspace === "taxonomy") {
       $("taxonomy-cards").replaceChildren();
       $("taxonomy-status").textContent = `规则读取失败：${error.message} 可刷新重试。`;
@@ -2000,21 +2432,28 @@ async function loadTaxonomy() {
 }
 async function loadTaxonomyFiles(append = false) {
   const token = ++state.taxonomyFilesRequest;
+  const signal = nextAbortSignal("taxonomyFiles");
   $("taxonomy-files-status").textContent = "正在读取已保存文件…";
   $("taxonomy-files-more").disabled = true;
   try {
-    const data = await api(`/files?limit=100&offset=${append ? state.taxonomyFiles.length : 0}`);
+    const data = await api(`/files?limit=100&offset=${append ? state.taxonomyFiles.length : 0}`, signal ? { signal } : void 0);
     if (token !== state.taxonomyFilesRequest || state.workspace !== "taxonomy") return;
     const selected = $("taxonomy-file-select").value;
     state.taxonomyFiles = append ? [...state.taxonomyFiles, ...data.files] : data.files;
     state.taxonomyFilesTotal = data.total;
     const select = $("taxonomy-file-select");
-    select.replaceChildren();
+    const optNodes = [];
     for (const file2 of state.taxonomyFiles) {
       const option = element("option", "", file2.original_name);
       option.value = file2.id;
-      select.append(option);
+      optNodes.push(option);
     }
+    if (!optNodes.length) {
+      const option = element("option", "", "暂无文件");
+      option.value = "";
+      optNodes.push(option);
+    }
+    replaceBatch(select, optNodes);
     $("taxonomy-files-count").textContent = `${data.total} 个文件`;
     $("taxonomy-files-status").textContent = data.total ? `已显示 ${state.taxonomyFiles.length} / ${data.total} 个文件` : "还没有文件。";
     $("taxonomy-files-more").classList.toggle("hidden", state.taxonomyFiles.length >= data.total);
@@ -2023,12 +2462,10 @@ async function loadTaxonomyFiles(append = false) {
       select.value = file.id;
       await inspectTaxonomyFile(file.id);
     } else {
-      const option = element("option", "", "暂无文件");
-      option.value = "";
-      select.append(option);
       $("taxonomy-file-status").replaceChildren();
     }
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.taxonomyFilesRequest && state.workspace === "taxonomy") $("taxonomy-files-status").textContent = `文件列表读取失败：${error.message} 可刷新重试。`;
   } finally {
     if (token === state.taxonomyFilesRequest) $("taxonomy-files-more").disabled = false;
@@ -2065,12 +2502,14 @@ function topicResult(classification) {
 async function inspectTaxonomyFile(id) {
   const token = ++state.taxonomyDetailRequest, file = state.taxonomyFiles.find((item) => item.id === id);
   if (!file) return;
+  const signal = nextAbortSignal("taxonomyDetail");
   $("taxonomy-file-status").replaceChildren(element("p", "workspace-status", "正在读取真实分类状态…"));
   try {
-    const data = await api(`/files/${encodeURIComponent(id)}/analysis`);
+    const data = await api(`/files/${encodeURIComponent(id)}/analysis`, signal ? { signal } : void 0);
     if (token !== state.taxonomyDetailRequest || state.workspace !== "taxonomy") return;
     renderTaxonomyFile(file, data.analysis);
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.taxonomyDetailRequest && state.workspace === "taxonomy") $("taxonomy-file-status").replaceChildren(element("p", "workspace-status", `读取失败：${error.message} 再次选择文件可重试。`));
   }
 }
@@ -2090,12 +2529,14 @@ async function openMemoriesForFile(fileId, fileName = "") {
 }
 function renderMemories() {
   const body = $("memories-body");
-  body.replaceChildren();
   const hasParent = !!state.memoriesParentId;
   $("memories-parent-banner").classList.toggle("hidden", !hasParent);
   if (hasParent) $("memories-parent-label").textContent = `正在按来源文件筛选：${state.memoriesParentName || state.memoriesParentId}`;
+  const rows = [];
   for (const item of state.memories) {
     const row = element("tr");
+    row.dataset.memoryId = item.id;
+    if (item.id === state.selectedMemoryId) row.classList.add("is-selected");
     const titleCell = element("td");
     const title = element("span", "filename-text", item.title || `条目 #${item.item_index ?? item.id}`);
     title.title = item.title || item.id;
@@ -2106,7 +2547,7 @@ function renderMemories() {
     sourceCell.append(element("span", "type-badge document", sourceFormatLabels[item.source_format] || item.source_format || "JSON"));
     if (item.parent_original_name) sourceCell.append(element("span", "file-topic", item.parent_original_name));
 
-    const sizeCell = element("td", "", `${item.turn_count ?? 0} 轮 · ${item.user_char_count ?? 0} 字`);
+    const sizeCell = element("td", "tabular-num", `${item.turn_count ?? 0} 轮 · ${item.user_char_count ?? 0} 字`);
 
     const statusCell = element("td");
     const topics = (item.topic_codes || []).map(topicLabel);
@@ -2127,8 +2568,9 @@ function renderMemories() {
     actionCell.append(btn);
     row.addEventListener("click", () => showMemoryDetail(item.id, btn));
     row.append(titleCell, sourceCell, sizeCell, statusCell, actionCell);
-    body.append(row);
+    rows.push(row);
   }
+  replaceBatch(body, rows);
   $("memories-table-wrapper").classList.toggle("hidden", !state.memories.length);
   $("memories-empty").classList.toggle("hidden", !!state.memories.length);
   $("memories-showing").textContent = `已显示 ${state.memories.length} / ${state.memoriesTotal} 条记忆`;
@@ -2136,9 +2578,15 @@ function renderMemories() {
 }
 async function loadMemories(append = false) {
   const token = ++state.memoriesRequest;
+  const signal = nextAbortSignal("memories");
   $("refresh-memories").disabled = true;
   $("memories-more").disabled = true;
   $("memories-error").classList.add("hidden");
+  if (isRealDom() && !append && !state.memories.length) {
+    replaceBatch($("memories-body"), buildSkeletonRows(4, 5));
+    $("memories-table-wrapper").classList.remove("hidden");
+    $("memories-empty").classList.add("hidden");
+  }
   try {
     const params = new URLSearchParams({ limit: "100", offset: String(append ? state.memories.length : 0) });
     const q = $("memories-search").value.trim();
@@ -2150,7 +2598,7 @@ async function loadMemories(append = false) {
     if (parentId) params.set("parent_file_id", parentId);
     if (rev === "pending" || rev === "reviewed") params.set("review_state", rev);
     else if (["certain", "uncertain", "conflicting"].includes(rev)) params.set("certainty", rev);
-    const data = await api(`/memories?${params}`);
+    const data = await api(`/memories?${params}`, signal ? { signal } : void 0);
     if (token !== state.memoriesRequest) return;
     const incoming = Array.isArray(data.items) ? data.items : [];
     state.memories = append ? [...state.memories, ...incoming] : incoming;
@@ -2166,7 +2614,12 @@ async function loadMemories(append = false) {
     }
     renderMemories();
   } catch (error) {
-    if (token !== state.memoriesRequest) return;
+    if (isAbortError(error) || token !== state.memoriesRequest) return;
+    if (!state.memories.length) {
+      $("memories-body").replaceChildren();
+      $("memories-table-wrapper").classList.add("hidden");
+      $("memories-empty").classList.remove("hidden");
+    }
     notice("memories-error", `记忆条目读取失败：${error.message}`, true);
   } finally {
     if (token === state.memoriesRequest) {
@@ -2179,16 +2632,22 @@ async function showMemoryDetail(itemId, trigger = document.activeElement) {
   state.disposeDetailPreview?.();
   state.disposeDetailPreview = null;
   const token = ++state.detailToken;
+  const signal = nextAbortSignal("detail");
+  state.selectedMemoryId = itemId;
+  syncSelectedMemoryRows();
   state.detailReturnFocus = trigger;
   $("detail-title").textContent = "记忆条目详情";
-  $("detail-body").replaceChildren(element("p", "dialog-message", "正在读取记忆条目…"));
+  $("detail-body").replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取记忆条目…"));
   if (!$("detail-dialog").open) $("detail-dialog").showModal();
   const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
   try {
     const encoded = encodeURIComponent(itemId);
     const [item, clauseData] = await Promise.all([
-      api(`/memories/${encoded}`),
-      api(`/memories/${encoded}/clauses`).catch(() => ({ clauses: [] }))
+      api(`/memories/${encoded}`, signal ? { signal } : void 0),
+      api(`/memories/${encoded}/clauses`, signal ? { signal } : void 0).catch((err) => {
+        if (isAbortError(err)) throw err;
+        return { clauses: [] };
+      })
     ]);
     if (!isCurrent()) return;
     $("detail-title").textContent = item.title || `记忆条目 #${item.item_index ?? item.id}`;
@@ -2243,6 +2702,7 @@ async function showMemoryDetail(itemId, trigger = document.activeElement) {
       renderClauseSummaryList(clauses, { onOpenReview: openReview })
     );
   } catch (error) {
+    if (isAbortError(error)) return;
     if (isCurrent()) $("detail-body").replaceChildren(element("p", "dialog-message", `读取失败：${error.message}`));
   }
 }
@@ -2284,7 +2744,7 @@ function renderReviewGroups() {
   $("review-groups-panel").classList.toggle("hidden", !groups.length);
   $("clear-review-group").classList.toggle("hidden", !state.reviewActiveGroup);
   const host = $("review-groups-list");
-  host.replaceChildren();
+  const nodes = [];
   for (const group of groups) {
     const gKey = group.batch_group_key || group.key;
     const selected = state.reviewActiveGroup?.batch_group_key === gKey;
@@ -2296,8 +2756,9 @@ function renderReviewGroups() {
       state.reviewActiveGroup = selected ? null : { ...group, batch_group_key: gKey };
       return loadReviewQueue();
     });
-    host.append(btn);
+    nodes.push(btn);
   }
+  replaceBatch(host, nodes);
   const active = state.reviewActiveGroup;
   $("review-batch-bar").classList.toggle("hidden", !active);
   if (active) {
@@ -2549,13 +3010,18 @@ async function selectReviewTarget(index) {
   $("review-target-position").textContent = `${clamped + 1} / ${targets.length}`;
   $("review-prev-target").disabled = clamped <= 0;
   $("review-next-target").disabled = clamped >= targets.length - 1;
-  for (let i = 0; i < $("review-targets-strip").children.length; i++) {
-    $("review-targets-strip").children[i].setAttribute("aria-selected", String(i === clamped));
+  const strip = $("review-targets-strip");
+  for (let i = 0; i < strip.children.length; i++) {
+    const selected = i === clamped;
+    strip.children[i].setAttribute("aria-selected", String(selected));
+    strip.children[i].tabIndex = selected ? 0 : -1;
+    if (selected) strip.children[i].scrollIntoView?.({ block: "nearest", inline: "center" });
   }
 
   state.disposeReviewPreview?.();
   state.disposeReviewPreview = null;
   const previewToken = ++state.reviewPreviewToken;
+  const signal = nextAbortSignal("reviewDetail");
   const isCurrent = () => previewToken === state.reviewPreviewToken && state.workspace === "review";
 
   $("review-preview-heading").textContent = target.title;
@@ -2581,27 +3047,28 @@ async function selectReviewTarget(index) {
       const endpoint = target.target_type === "memory_item"
         ? `/memories/${encodeURIComponent(target.target_id)}/clauses`
         : `/files/${encodeURIComponent(target.target_id)}/clauses`;
-      const full = await api(endpoint);
+      const full = await api(endpoint, signal ? { signal } : void 0);
       if (!isCurrent()) return;
       const allClauses = full.clauses || [...(full.universal || []), ...(full.type_specific || [])];
       if (allClauses.length) {
         displayClauses = allClauses.map((c) => ({ ...c, target_type: target.target_type, target_id: target.target_id }));
       }
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) return;
     }
   }
-  for (const clause of displayClauses) clausesBody.append(buildReviewClauseCard(clause));
+  replaceBatch(clausesBody, displayClauses.map((clause) => buildReviewClauseCard(clause)));
 
   const terms = extractEvidenceTerms(displayClauses);
   const previewBody = $("review-preview-body");
-  previewBody.replaceChildren(element("p", "workspace-status", "正在加载安全还原预览…"));
+  previewBody.replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "workspace-status", "正在加载安全还原预览…"));
   try {
     if (target.target_type === "memory_item") {
-      const mem = await api(`/memories/${encodeURIComponent(target.target_id)}`);
+      const mem = await api(`/memories/${encodeURIComponent(target.target_id)}`, signal ? { signal } : void 0);
       if (!isCurrent()) return;
       previewBody.replaceChildren(buildConversationCards(mem.preview?.messages || mem.messages || [], terms));
     } else {
-      const rich = await api(`/files/${encodeURIComponent(target.target_id)}/rich-preview`);
+      const rich = await api(`/files/${encodeURIComponent(target.target_id)}/rich-preview`, signal ? { signal } : void 0);
       if (!isCurrent()) return;
       state.disposeReviewPreview = renderRichPreview(previewBody, rich, {
         fileId: target.target_id,
@@ -2612,6 +3079,7 @@ async function selectReviewTarget(index) {
       });
     }
   } catch (error) {
+    if (isAbortError(error)) return;
     if (isCurrent()) previewBody.replaceChildren(element("p", "workspace-status", `预览加载失败：${error.message}`));
   }
 }
@@ -2620,16 +3088,19 @@ function renderReviewTargets() {
   $("review-empty").classList.toggle("hidden", targets.length > 0);
   $("review-workbench").classList.toggle("hidden", targets.length === 0);
   const strip = $("review-targets-strip");
-  strip.replaceChildren();
+  const chips = [];
   targets.forEach((target, idx) => {
     const chip = element("button", "review-target-chip");
     chip.type = "button";
     chip.setAttribute("role", "option");
-    chip.setAttribute("aria-selected", String(idx === state.reviewSelectedIndex));
-    chip.append(element("span", "", target.title), element("span", "count-badge", String(target.clauses.length)));
+    const selected = idx === state.reviewSelectedIndex;
+    chip.setAttribute("aria-selected", String(selected));
+    chip.tabIndex = selected ? 0 : -1;
+    chip.append(element("span", "", target.title), element("span", "count-badge tabular-num", String(target.clauses.length)));
     chip.addEventListener("click", () => selectReviewTarget(idx));
-    strip.append(chip);
+    chips.push(chip);
   });
+  replaceBatch(strip, chips);
   if (targets.length) {
     selectReviewTarget(Math.min(state.reviewSelectedIndex, targets.length - 1));
   } else {
@@ -2639,9 +3110,11 @@ function renderReviewTargets() {
 }
 async function loadReviewQueue() {
   const token = ++state.reviewRequest;
+  const signal = nextAbortSignal("review");
   $("refresh-review").disabled = true;
   try {
     if (isWorkbenchEnabled()) await loadInducedSchemas();
+    if (token !== state.reviewRequest) return;
     const params = new URLSearchParams({ limit: "100", offset: "0" });
     const status = $("review-status-filter").value || "pending";
     const certainty = $("review-certainty-filter").value || "all";
@@ -2652,7 +3125,7 @@ async function loadReviewQueue() {
     if (targetType !== "all") params.set("target_type", targetType);
     if (q) params.set("q", q);
     if (state.reviewActiveGroup?.batch_group_key) params.set("batch_group_key", state.reviewActiveGroup.batch_group_key);
-    const data = await api(`/reviews/queue?${params}`);
+    const data = await api(`/reviews/queue?${params}`, signal ? { signal } : void 0);
     if (token !== state.reviewRequest) return;
     state.reviewItems = Array.isArray(data.items) ? data.items : [];
     state.reviewGroups = Array.isArray(data.groups) ? data.groups : [];
@@ -2666,6 +3139,7 @@ async function loadReviewQueue() {
     renderReviewGroups();
     renderReviewTargets();
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.reviewRequest) notice("review-feedback", `待审核队列加载失败：${error.message}`, true);
   } finally {
     if (token === state.reviewRequest) $("refresh-review").disabled = false;
@@ -2676,29 +3150,30 @@ function populateOverrideCodes() {
   const axis = $("override-axis").value || "topic";
   const select = $("override-code");
   const current = select.value;
-  select.replaceChildren();
   const choices = codeChoicesForAxis(axis);
   if (!choices.length) {
     const emptyOpt = element("option", "", "请先运行 3 轮筛选生成 Schema");
     emptyOpt.value = "";
-    select.append(emptyOpt);
+    select.replaceChildren(emptyOpt);
     return;
   }
+  const optNodes = [];
   for (const [code, label] of choices) {
     const opt = element("option", "", label);
     opt.value = code;
-    select.append(opt);
+    optNodes.push(opt);
   }
+  replaceBatch(select, optNodes);
   if (current && Array.from(select.options || []).some((opt) => opt.value === current)) select.value = current;
 }
 function renderRuleOverrides() {
   const list = $("overrides-list");
-  list.replaceChildren();
   $("overrides-count").textContent = String(state.overrides.length);
   if (!state.overrides.length) {
-    list.append(element("p", "workspace-status", "尚未添加本地规则补丁。"));
+    list.replaceChildren(element("p", "workspace-status", "尚未添加本地规则补丁。"));
     return;
   }
+  const nodes = [];
   for (const item of state.overrides) {
     const row = element("div", `override-item${item.enabled === false || item.enabled === 0 ? " disabled" : ""}`);
     const info = element("div", "pill-row");
@@ -2712,8 +3187,9 @@ function renderRuleOverrides() {
     toggle.type = "button";
     toggle.addEventListener("click", () => toggleRuleOverride(item.id, !enabled));
     row.append(info, toggle);
-    list.append(row);
+    nodes.push(row);
   }
+  replaceBatch(list, nodes);
 }
 async function loadRuleOverrides() {
   const token = ++state.overridesRequest;
@@ -2724,6 +3200,7 @@ async function loadRuleOverrides() {
     state.overrides = Array.isArray(data.overrides) ? data.overrides : Array.isArray(data.items) ? data.items : [];
     renderRuleOverrides();
   } catch (error) {
+    if (isAbortError(error)) return;
     if (token === state.overridesRequest) notice("override-feedback", `规则补丁读取失败：${error.message}`, true);
   }
 }
@@ -2813,19 +3290,567 @@ async function loadExportWorkspace() {
       ["启用规则补丁", activeOverrides]
     ];
     const grid = $("export-summary-cards");
-    grid.replaceChildren();
+    const cards = [];
     for (const [label, value] of stats) {
       const card = element("div", "data-surface export-stat-card");
-      card.append(element("span", "workspace-status", label), element("strong", "export-stat-value", String(value)));
-      grid.append(card);
+      card.append(element("span", "workspace-status", label), element("strong", "export-stat-value tabular-num", String(value)));
+      cards.push(card);
     }
+    replaceBatch(grid, cards);
     updateReviewPendingBadge(reviewData.summary?.pending ?? reviewData.total ?? 0);
   } finally {
     if (token === state.exportRequest) $("refresh-export").disabled = false;
   }
 }
 
+const themeStorageKey = "datlab.theme";
+const themeOrder = ["auto", "light", "dark"];
+const themeLabels = { auto: "自动", light: "浅色", dark: "深色" };
+function buildThemeIcon(mode) {
+  if (typeof document.createElementNS !== "function") return null;
+  const svg = svgEl("svg", { viewBox: "0 0 16 16", width: 15, height: 15, fill: "none", stroke: "currentColor", "stroke-width": 1.4, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
+  if (mode === "light") {
+    svg.append(
+      svgEl("circle", { cx: 8, cy: 8, r: 3.1 }),
+      svgEl("path", { d: "M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" })
+    );
+  } else if (mode === "dark") {
+    svg.append(svgEl("path", { d: "M12.9 9.8A5.4 5.4 0 0 1 6.2 3.1a5.4 5.4 0 1 0 6.7 6.7Z" }));
+  } else {
+    svg.append(
+      svgEl("circle", { cx: 8, cy: 8, r: 5.5 }),
+      svgEl("path", { d: "M8 2.5a5.5 5.5 0 0 0 0 11Z", fill: "currentColor", stroke: "none" })
+    );
+  }
+  return svg;
+}
+function applyTheme(mode, persist = true) {
+  const normalized = themeOrder.includes(mode) ? mode : "auto";
+  state.theme = normalized;
+  if (typeof document !== "undefined" && document.documentElement?.dataset) {
+    if (normalized === "auto") delete document.documentElement.dataset.theme;
+    else document.documentElement.dataset.theme = normalized;
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(themeStorageKey, normalized);
+    } catch {
+    }
+  }
+  const label = $("theme-toggle-label");
+  if (label) label.textContent = themeLabels[normalized];
+  const iconHost = $("theme-toggle-icon");
+  if (iconHost && typeof document.createElementNS === "function") {
+    const icon = buildThemeIcon(normalized);
+    if (icon) iconHost.replaceChildren(icon);
+  }
+  const toggleBtn = $("theme-toggle");
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-label", `切换明暗主题（当前：${themeLabels[normalized]}）`);
+    toggleBtn.title = `当前主题：${themeLabels[normalized]}（点击切换）`;
+  }
+}
+function cycleTheme() {
+  const idx = themeOrder.indexOf(state.theme);
+  applyTheme(themeOrder[(idx + 1) % themeOrder.length], true);
+}
+function initTheme() {
+  let saved = "auto";
+  try {
+    saved = localStorage.getItem(themeStorageKey) || "auto";
+  } catch {
+  }
+  applyTheme(saved, false);
+}
+
+const workspaceDisplayNames = {
+  files: "文件",
+  memories: "记忆条目",
+  review: "待审核队列",
+  structure: "结构 Schema",
+  taxonomy: "分类规则",
+  export: "定稿导出"
+};
+const commandPaletteState = {
+  items: [],
+  activeIndex: 0
+};
+function fuzzyScore(text, query) {
+  const needle = String(query || "").trim().toLocaleLowerCase();
+  if (!needle) return 1;
+  const hay = String(text || "").toLocaleLowerCase();
+  if (!hay) return 0;
+  if (hay === needle) return 1200;
+  if (hay.startsWith(needle)) return 1000 - (hay.length - needle.length);
+  const idx = hay.indexOf(needle);
+  if (idx !== -1) return 600 - idx;
+  let pos = 0;
+  let gaps = 0;
+  for (const ch of needle) {
+    const found = hay.indexOf(ch, pos);
+    if (found === -1) return 0;
+    gaps += found - pos;
+    pos = found + 1;
+  }
+  return Math.max(1, 250 - gaps);
+}
+function refreshCurrentWorkspace() {
+  if (state.workspace === "files") return loadRecords();
+  if (state.workspace === "memories") return loadMemories(false);
+  if (state.workspace === "review") return loadReviewQueue();
+  if (state.workspace === "structure") return loadSchemaGroups();
+  if (state.workspace === "taxonomy") {
+    const tasks = [loadTaxonomy(), loadTaxonomyFiles()];
+    if (isWorkbenchEnabled()) tasks.push(loadRuleOverrides());
+    return Promise.all(tasks);
+  }
+  if (state.workspace === "export") return loadExportWorkspace();
+  return Promise.resolve();
+}
+function collectCommandPaletteItems() {
+  const items = [];
+  for (const mode of visibleWorkspaceModes()) {
+    items.push({
+      group: "工作区",
+      label: workspaceDisplayNames[mode] || mode,
+      meta: state.workspace === mode ? "当前" : mode,
+      keywords: `${workspaceDisplayNames[mode] || ""} ${mode} workspace tab`,
+      run: () => switchWorkspace(mode)
+    });
+  }
+  items.push(
+    {
+      group: "快捷操作",
+      label: "上传文件",
+      meta: "打开上传窗口",
+      keywords: "upload 导入 添加文件",
+      run: () => openUploadDialog()
+    },
+    {
+      group: "快捷操作",
+      label: "刷新当前列表",
+      meta: workspaceDisplayNames[state.workspace] || state.workspace,
+      keywords: "refresh reload 重新加载",
+      run: () => refreshCurrentWorkspace()
+    },
+    {
+      group: "快捷操作",
+      label: "切换明暗主题",
+      meta: `当前：${themeLabels[state.theme] || "自动"}`,
+      keywords: "theme dark light auto 外观 深色 浅色",
+      run: () => cycleTheme()
+    }
+  );
+  if (isWorkbenchEnabled()) {
+    items.push({
+      group: "快捷操作",
+      label: "诱导分类 Schema（3 轮程序筛选）",
+      meta: "Topic & Task",
+      keywords: "induce schema 分类 聚类 筛选",
+      run: () => triggerSchemaInduction(state.workspace === "review" ? "review-feedback" : "taxonomy-induce-feedback")
+    });
+  }
+  for (const file of state.records.slice(0, 60)) {
+    items.push({
+      group: "文件",
+      label: file.original_name,
+      meta: `${String(file.detected_type || "").toUpperCase()} · ${formatBytes(file.file_size)}`,
+      keywords: `${file.original_name} ${file.detected_type} ${file.mapped_name || ""}`,
+      run: () => {
+        if (state.workspace !== "files") switchWorkspace("files", { load: false });
+        showDetails(file.id);
+      }
+    });
+  }
+  for (const group of state.schemaGroups.slice(0, 30)) {
+    const title = (group.detected_types?.join(" / ") || group.detected_type || "unknown").toUpperCase();
+    items.push({
+      group: "结构 Schema",
+      label: title,
+      meta: `${group.file_count} 个文件`,
+      keywords: `${title} ${group.schema_fingerprint || ""}`,
+      run: async () => {
+        await switchWorkspace("structure", { load: false });
+        await selectSchemaGroup(group);
+      }
+    });
+  }
+  const taxEntries = getIndexedTaxonomyEntries() || [];
+  for (const entry of taxEntries.slice(0, 40)) {
+    const kindLabel = entry.kind === "topics" ? "主题" : "任务";
+    items.push({
+      group: "分类规则",
+      label: entry.rule.label_zh || entry.code,
+      meta: `${kindLabel} · ${entry.code}`,
+      keywords: `${entry.code} ${entry.rule.label_zh || ""} ${kindLabel}`,
+      run: async () => {
+        state.selectedRule = entry.key;
+        await switchWorkspace("taxonomy", { load: false });
+        renderTaxonomy();
+      }
+    });
+  }
+  return items;
+}
+function renderCommandPaletteList() {
+  const list = $("command-palette-list");
+  const input = $("command-palette-input");
+  if (!list || !input) return;
+  const query = input.value.trim();
+  const all = collectCommandPaletteItems();
+  const matched = query
+    ? all
+      .map((item) => ({ item, score: Math.max(fuzzyScore(item.label, query) * 2, fuzzyScore(`${item.group} ${item.label} ${item.meta} ${item.keywords}`, query)) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 24)
+      .map((entry) => entry.item)
+    : all.slice(0, 20);
+  commandPaletteState.items = matched;
+  commandPaletteState.itemNodes = [];
+  commandPaletteState.activeIndex = matched.length ? Math.min(commandPaletteState.activeIndex, matched.length - 1) : 0;
+  if (!matched.length) {
+    replaceBatch(list, [element("li", "command-empty", "未找到匹配的命令、文件或规则")]);
+    return;
+  }
+  const nodes = [];
+  let lastGroup = null;
+  matched.forEach((item, idx) => {
+    if (item.group !== lastGroup) {
+      const header = element("li", "command-item-group", item.group);
+      header.setAttribute("role", "presentation");
+      nodes.push(header);
+      lastGroup = item.group;
+    }
+    const li = element("li", "command-item");
+    li.setAttribute("role", "option");
+    const active = idx === commandPaletteState.activeIndex;
+    li.dataset.active = String(active);
+    li.setAttribute("aria-selected", String(active));
+    li.append(
+      element("span", "command-item-label", item.label),
+      element("span", "command-item-meta tabular-num", item.meta)
+    );
+    li.addEventListener("mouseenter", () => setCommandActiveIndex(idx, false));
+    li.addEventListener("click", () => executeCommandItem(idx));
+    commandPaletteState.itemNodes.push(li);
+    nodes.push(li);
+  });
+  replaceBatch(list, nodes);
+}
+function setCommandActiveIndex(index, scroll = true) {
+  const itemNodes = commandPaletteState.itemNodes || [];
+  const count = commandPaletteState.items.length;
+  if (!count || !itemNodes.length) return;
+  const next = (index + count) % count;
+  commandPaletteState.activeIndex = next;
+  for (let i = 0; i < itemNodes.length; i++) {
+    const active = i === next;
+    itemNodes[i].dataset.active = String(active);
+    itemNodes[i].setAttribute("aria-selected", String(active));
+    if (active && scroll) itemNodes[i].scrollIntoView?.({ block: "nearest" });
+  }
+}
+function closeCommandPalette() {
+  const dialog = $("command-palette");
+  if (dialog?.open) dialog.close();
+}
+function executeCommandItem(index) {
+  const item = commandPaletteState.items[index];
+  if (!item) return;
+  closeCommandPalette();
+  item.run();
+}
+function openCommandPalette(trigger = document.activeElement) {
+  const dialog = $("command-palette");
+  const input = $("command-palette-input");
+  if (!dialog || !input || typeof dialog.showModal !== "function") return;
+  if (dialog.open) {
+    closeCommandPalette();
+    return;
+  }
+  state.commandReturnFocus = trigger;
+  input.value = "";
+  commandPaletteState.activeIndex = 0;
+  renderCommandPaletteList();
+  dialog.showModal();
+  input.focus?.();
+}
+
+function wireDialogBackdropClose(dialogId, onClose) {
+  const dialog = $(dialogId);
+  if (!dialog) return;
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog || typeof dialog.getBoundingClientRect !== "function") return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) {
+      if (typeof onClose === "function") onClose();
+      else dialog.close();
+    }
+  });
+}
+
+function isEditableTarget(target) {
+  if (!target) return false;
+  const tag = String(target.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(target.isContentEditable);
+}
+function isAnyDialogOpen() {
+  return Boolean($("upload-dialog")?.open || $("detail-dialog")?.open || $("command-palette")?.open);
+}
+function stepTableSelection(bodyId, idKey, stateKey, delta) {
+  const body = $(bodyId);
+  if (!body) return;
+  const rows = Array.from(body.children).filter((row) => row.dataset?.[idKey]);
+  if (!rows.length) return;
+  const currentIdx = rows.findIndex((row) => row.dataset[idKey] === state[stateKey]);
+  let nextIdx;
+  if (currentIdx === -1) nextIdx = delta > 0 ? 0 : rows.length - 1;
+  else nextIdx = Math.max(0, Math.min(rows.length - 1, currentIdx + delta));
+  state[stateKey] = rows[nextIdx].dataset[idKey];
+  if (stateKey === "selectedFileId") syncSelectedFileRows();
+  else syncSelectedMemoryRows();
+  rows[nextIdx].scrollIntoView?.({ block: "nearest" });
+}
+function focusWorkspaceSearch() {
+  const map = {
+    files: "search",
+    memories: "memories-search",
+    review: "review-search",
+    structure: "schema-group-search",
+    taxonomy: "taxonomy-search"
+  };
+  const input = $(map[state.workspace] || "search");
+  if (input && typeof input.focus === "function") {
+    input.focus();
+    input.select?.();
+  }
+}
+
+function wireGlobalDropOverlay() {
+  if (!isRealDom() || typeof window === "undefined") return;
+  const overlay = $("global-drop-overlay");
+  if (!overlay) return;
+  let dragDepth = 0;
+  const hasFiles = (event) => {
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return Array.from(types).includes("Files");
+  };
+  const hideOverlay = () => {
+    dragDepth = 0;
+    overlay.classList.add("hidden");
+    overlay.setAttribute("aria-hidden", "true");
+  };
+  window.addEventListener("dragenter", (event) => {
+    if (!hasFiles(event) || state.busy) return;
+    dragDepth += 1;
+    if (!$("upload-dialog")?.open) {
+      overlay.classList.remove("hidden");
+      overlay.setAttribute("aria-hidden", "false");
+    }
+  });
+  window.addEventListener("dragover", (event) => {
+    if (hasFiles(event)) event.preventDefault();
+  });
+  window.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) hideOverlay();
+  });
+  window.addEventListener("drop", (event) => {
+    const files = event.dataTransfer?.files;
+    hideOverlay();
+    if (!files || !files.length || state.busy) return;
+    const inDropZone = typeof event.target?.closest === "function" && Boolean(event.target.closest("#drop-zone"));
+    if (inDropZone) return;
+    event.preventDefault();
+    openUploadDialog();
+    addFiles(files);
+  });
+  window.addEventListener("dragend", hideOverlay);
+  window.addEventListener("blur", hideOverlay);
+}
+
+const reviewSplitStorageKey = "datlab.reviewSplit";
+function applyReviewSplit(pct, persist = true) {
+  const clamped = Math.max(28, Math.min(72, Math.round(pct * 10) / 10));
+  const resizer = $("review-split-resizer");
+  const split = resizer?.parentElement || (typeof document.querySelector === "function" ? document.querySelector(".review-workbench-split") : null);
+  if (split?.style) split.style.setProperty("--review-split-left", `${clamped}%`);
+  if (resizer) {
+    resizer.setAttribute("aria-valuenow", String(Math.round(clamped)));
+    resizer.setAttribute("aria-valuemin", "28");
+    resizer.setAttribute("aria-valuemax", "72");
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(reviewSplitStorageKey, String(clamped));
+    } catch {
+    }
+  }
+  return clamped;
+}
+function wireReviewSplitResizer() {
+  if (!isRealDom()) return;
+  const resizer = $("review-split-resizer");
+  if (!resizer) return;
+  let currentPct = 50;
+  try {
+    const stored = Number(localStorage.getItem(reviewSplitStorageKey));
+    if (Number.isFinite(stored) && stored >= 28 && stored <= 72) currentPct = stored;
+  } catch {
+  }
+  currentPct = applyReviewSplit(currentPct, false);
+  let dragging = false;
+  let activePointerId = null;
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragging = true;
+    activePointerId = event.pointerId;
+    resizer.setPointerCapture?.(event.pointerId);
+    resizer.classList.add("is-dragging");
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    const split = resizer.parentElement;
+    const rect = split?.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0) return;
+    currentPct = applyReviewSplit((event.clientX - rect.left) / rect.width * 100, true);
+  });
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("is-dragging");
+    if (activePointerId !== null) {
+      try {
+        resizer.releasePointerCapture?.(activePointerId);
+      } catch {
+      }
+      activePointerId = null;
+    }
+  };
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+  resizer.addEventListener("dblclick", () => {
+    currentPct = applyReviewSplit(50, true);
+  });
+  resizer.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 1 : 3;
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      currentPct = applyReviewSplit(currentPct - step, true);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      currentPct = applyReviewSplit(currentPct + step, true);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      currentPct = applyReviewSplit(50, true);
+    }
+  });
+}
+
+let memoriesSearchTimer;
+function scheduleMemoriesSearch() {
+  clearTimeout(memoriesSearchTimer);
+  memoriesSearchTimer = setTimeout(() => loadMemories(false), 220);
+}
+let reviewSearchTimer;
+function scheduleReviewSearch() {
+  clearTimeout(reviewSearchTimer);
+  reviewSearchTimer = setTimeout(() => loadReviewQueue(), 220);
+}
+
 wireWorkspaceTabs();
+initTheme();
+$("theme-toggle")?.addEventListener("click", cycleTheme);
+$("open-command-palette")?.addEventListener("click", (event) => openCommandPalette(event.currentTarget));
+$("command-palette-input")?.addEventListener("input", () => {
+  commandPaletteState.activeIndex = 0;
+  renderCommandPaletteList();
+});
+$("command-palette-input")?.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    setCommandActiveIndex(commandPaletteState.activeIndex + 1, true);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    setCommandActiveIndex(commandPaletteState.activeIndex - 1, true);
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    executeCommandItem(commandPaletteState.activeIndex);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeCommandPalette();
+  }
+});
+$("command-palette")?.addEventListener("close", (event) => restoreFocus(state.commandReturnFocus, event.target));
+wireDialogBackdropClose("command-palette", closeCommandPalette);
+
+document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && String(event.key || "").toLowerCase() === "k") {
+    event.preventDefault();
+    openCommandPalette(document.activeElement);
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (isAnyDialogOpen() || isEditableTarget(event.target)) return;
+  if (event.key === "/") {
+    event.preventDefault();
+    focusWorkspaceSearch();
+    return;
+  }
+  if (event.key === "j" || event.key === "k") {
+    const delta = event.key === "j" ? 1 : -1;
+    if (state.workspace === "files") {
+      event.preventDefault();
+      stepTableSelection("results-body", "fileId", "selectedFileId", delta);
+    } else if (state.workspace === "memories") {
+      event.preventDefault();
+      stepTableSelection("memories-body", "memoryId", "selectedMemoryId", delta);
+    } else if (state.workspace === "review" && state.reviewTargets.length) {
+      event.preventDefault();
+      selectReviewTarget(state.reviewSelectedIndex + delta);
+    }
+    return;
+  }
+  if ((event.key === "[" || event.key === "]") && state.workspace === "review" && state.reviewTargets.length) {
+    event.preventDefault();
+    selectReviewTarget(state.reviewSelectedIndex + (event.key === "]" ? 1 : -1));
+    return;
+  }
+  if (event.key === "Enter") {
+    const tag = String(event.target?.tagName || "").toUpperCase();
+    if (["BUTTON", "A", "SUMMARY", "SELECT", "INPUT", "TEXTAREA"].includes(tag)) return;
+    if (state.workspace === "files" && state.selectedFileId) {
+      event.preventDefault();
+      showDetails(state.selectedFileId);
+    } else if (state.workspace === "memories" && state.selectedMemoryId) {
+      event.preventDefault();
+      showMemoryDetail(state.selectedMemoryId);
+    }
+  }
+});
+
+$("review-targets-strip")?.addEventListener("keydown", (event) => {
+  const count = state.reviewTargets.length;
+  if (!count) return;
+  let next = null;
+  if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (state.reviewSelectedIndex + 1) % count;
+  else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (state.reviewSelectedIndex + count - 1) % count;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = count - 1;
+  if (next !== null) {
+    event.preventDefault();
+    selectReviewTarget(next);
+    $("review-targets-strip").children[next]?.focus?.();
+  }
+});
+
+wireGlobalDropOverlay();
+wireReviewSplitResizer();
+
 $("refresh-schemas").addEventListener("click", loadSchemaGroups);
 $("schema-group-search").addEventListener("input", renderSchemaGroups);
 $("schema-files-more").addEventListener("click", () => loadSchemaFiles(true));
@@ -2840,7 +3865,7 @@ $("taxonomy-file-select").addEventListener("change", (event) => inspectTaxonomyF
 $("taxonomy-files-more").addEventListener("click", () => loadTaxonomyFiles(true));
 $("refresh-memories").addEventListener("click", () => loadMemories(false));
 $("memories-more").addEventListener("click", () => loadMemories(true));
-$("memories-search").addEventListener("input", () => loadMemories(false));
+$("memories-search").addEventListener("input", scheduleMemoriesSearch);
 $("memories-format").addEventListener("change", () => loadMemories(false));
 $("memories-parent-filter").addEventListener("change", () => {
   const val = $("memories-parent-filter").value;
@@ -2858,7 +3883,7 @@ $("clear-memories-parent").addEventListener("click", () => {
 $("induce-schema-button")?.addEventListener("click", () => triggerSchemaInduction("taxonomy-induce-feedback"));
 $("review-induce-schema")?.addEventListener("click", () => triggerSchemaInduction("review-feedback"));
 $("refresh-review").addEventListener("click", loadReviewQueue);
-$("review-search").addEventListener("input", loadReviewQueue);
+$("review-search").addEventListener("input", scheduleReviewSearch);
 $("review-status-filter").addEventListener("change", loadReviewQueue);
 $("review-certainty-filter").addEventListener("change", loadReviewQueue);
 $("review-target-filter").addEventListener("change", loadReviewQueue);
@@ -2915,7 +3940,7 @@ $("mapping-input").addEventListener("change", async (event) => {
 for (const id of ["pause-upload", "pause-upload-compact"]) $(id).addEventListener("click", () => {
   state.pauseRequested = true;
   renderQueue();
-  updateProgress();
+  flushProgressUpdate();
 });
 $("forget-sessions").addEventListener("click", () => {
   if (state.busy) return;
@@ -2975,22 +4000,18 @@ $("api-token").addEventListener("keydown", (event) => {
 });
 $("close-upload").addEventListener("click", closeUploadDialog);
 $("upload-dialog").addEventListener("close", (event) => restoreFocus(state.uploadReturnFocus, event.target));
+wireDialogBackdropClose("upload-dialog", closeUploadDialog);
 $("detail-dialog").addEventListener("close", (event) => {
   if (event.target.open) return;
   ++state.detailToken;
+  abortSlot("detail");
   state.disposeDetailPreview?.();
   state.disposeDetailPreview = null;
   restoreFocus(state.detailReturnFocus, event.target);
 });
 $("dismiss-errors").addEventListener("click", () => renderErrors([]));
 $("close-dialog").addEventListener("click", () => $("detail-dialog").close());
-$("detail-dialog").addEventListener("click", (event) => {
-  if (event.target === $("detail-dialog")) {
-    const rect = event.target.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)
-      event.target.close();
-  }
-});
+wireDialogBackdropClose("detail-dialog");
 window.addEventListener("beforeunload", (event) => {
   if (state.busy) {
     event.preventDefault();
@@ -3032,8 +4053,10 @@ function loadConfiguration() {
       applyWorkbenchCapabilities();
       $("topic-filter").classList.toggle("hidden", !state.limits.topic_classification);
       if (state.limits.topic_classification) {
-        $("taxonomy-heading").textContent = "主题分类与规则";
-        $("taxonomy-note").textContent = "根据转译后的正文样本匹配主题规则。展开文件状态可查看分类和判断依据。";
+        if (!isWorkbenchEnabled()) {
+          $("taxonomy-heading").textContent = "主题分类与规则";
+          $("taxonomy-note").textContent = "根据转译后的正文样本匹配主题规则。展开文件状态可查看分类和判断依据。";
+        }
         for (const [code, label] of Object.entries(state.limits.topic_labels || {})) {
           if (code === "OTHER" || Array.from($("topic-filter").options).some(option => option.value === code)) continue;
           const option = element("option", "", label);
@@ -3057,6 +4080,7 @@ function loadConfiguration() {
 async function initialize() {
   const mode = rememberedWorkspace();
   await switchWorkspace(mode, { load: false });
+  state.initialized = true;
   await Promise.all([loadConfiguration(), api("/health").catch(() => {})]);
   if (state.limits?.authentication_required) {
     $("empty-title").textContent = "输入访问令牌后查看文件";
