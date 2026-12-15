@@ -2,388 +2,497 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="description" content="保留原件，查看文件结构与分类依据。" />
-<title>
-  DAT Lab · 文件工作台
-</title>
-<link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="./static/styles.css" />
-<script src="./static/app.js" defer>
-</script>
-</head>
-<body>
-  <header class="topbar">
-    <a class="brand" href="./" aria-label="DAT Lab 首页">
-      <span class="brand-mark" aria-hidden="true">
-        D
-      </span>
-      DAT Lab
-    </a>
-    <nav class="workspace-tabs" role="tablist" aria-label="工作区">
-      <button id="tab-files" type="button" role="tab" aria-selected="true" aria-controls="workspace-files" tabindex="0">
-        文件
-      </button>
-      <button id="tab-structure" type="button" role="tab" aria-selected="false" aria-controls="workspace-structure" tabindex="-1">
-        结构 Schema
-      </button>
-      <button id="tab-taxonomy" type="button" role="tab" aria-selected="false" aria-controls="workspace-taxonomy" tabindex="-1">
-        分类规则
-      </button>
-    </nav>
-    <div class="topbar-actions">
-      <span id="connection" class="connection">
-        <span class="connection-dot">
-        </span>
-        <span id="connection-label">
-          连接中
-        </span>
-      </span>
-      <button id="open-upload" class="button button-primary" type="button">
-        上传文件
-      </button>
-    </div>
-  </header>
-  <main>
-    <div id="page-message" class="notice hidden" role="status" aria-live="polite">
-    </div>
-    <button id="open-authentication" class="text-button hidden" type="button">访问令牌</button>
-    <div id="shared-intake" class="transfer-strip hidden" role="status" aria-live="polite">
-      <span id="compact-upload-status">
-        没有待上传文件
-      </span>
-      <div>
-        <button id="pause-upload-compact" class="text-button hidden" type="button">
-          暂停
-        </button>
-        <button id="open-upload-progress" class="text-button" type="button">
-          查看上传
-        </button>
-      </div>
-    </div>
-    <section id="batch-errors" class="batch-errors hidden" aria-live="polite">
-      <div class="panel-heading">
-        <h2>
-          需要重试
-        </h2>
-        <button id="dismiss-errors" class="text-button" type="button">
-          收起
-        </button>
-      </div>
-      <ul id="error-list">
-      </ul>
-    </section>
-    <section id="workspace-files" class="workspace-panel" role="tabpanel" aria-labelledby="tab-files" tabindex="0">
-      <div class="section-heading">
-        <h1>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="保留原件，查看文件结构、拆解记忆、分类条款与人工审核依据。" />
+    <title>
+      DAT Lab · 文件工作台
+    </title>
+    <link rel="icon" href="./static/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./static/styles.css" />
+    <script src="./static/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="DAT Lab 首页">
+        <span class="brand-mark" aria-hidden="true">D</span>
+        DAT Lab
+      </a>
+      <nav class="workspace-tabs" role="tablist" aria-label="工作区">
+        <button id="tab-files" type="button" role="tab" aria-selected="true" aria-controls="workspace-files" tabindex="0">
           文件
-          <span id="record-count" class="count-badge">
-            0
-          </span>
-        </h1>
-        <button id="refresh-button" class="button button-secondary" type="button">
-          刷新
+        </button>
+        <button id="tab-memories" class="workbench-only" type="button" role="tab" aria-selected="false" aria-controls="workspace-memories" tabindex="-1">
+          记忆条目
+        </button>
+        <button id="tab-review" class="workbench-only" type="button" role="tab" aria-selected="false" aria-controls="workspace-review" tabindex="-1">
+          待审核队列
+          <span id="review-pending-badge" class="tab-badge hidden">0</span>
+        </button>
+        <button id="tab-structure" type="button" role="tab" aria-selected="false" aria-controls="workspace-structure" tabindex="-1">
+          结构 Schema
+        </button>
+        <button id="tab-taxonomy" type="button" role="tab" aria-selected="false" aria-controls="workspace-taxonomy" tabindex="-1">
+          分类规则
+        </button>
+        <button id="tab-export" class="workbench-only" type="button" role="tab" aria-selected="false" aria-controls="workspace-export" tabindex="-1">
+          定稿导出
+        </button>
+      </nav>
+      <div class="topbar-actions">
+        <span id="connection" class="connection">
+          <span class="connection-dot"></span>
+          <span id="connection-label">连接中</span>
+        </span>
+        <button id="open-upload" class="button button-primary" type="button">
+          上传文件
         </button>
       </div>
-      <div class="results-toolbar files-toolbar">
-        <input id="search" type="search" placeholder="搜索文件名" aria-label="搜索全部文件名" />
-      <select id="type-filter" aria-label="文件格式">
-        <option value="all">
-          全部格式
-        </option>
-        <option value="pdf">
-          PDF
-        </option>
-        <option value="png">
-          PNG
-        </option>
-        <option value="jpeg">
-          JPEG
-        </option>
-        <option value="json">
-          JSON
-        </option>
-        <option value="csv">
-          CSV
-        </option>
-        <option value="tsv">
-          TSV
-        </option>
-        <option value="text">
-          文本
-        </option>
-        <option value="zip">
-          ZIP
-        </option>
-        <option value="unknown">
-          未知格式
-        </option>
-      </select>
-      <select id="topic-filter" class="hidden" aria-label="文件主题">
-        <option value="all">全部主题</option>
-        <option value="unclassified">证据不足</option>
-        <option value="unsupported">无可分类正文</option>
-        <option value="pending">待分类</option>
-      </select>
-    </div>
-    <div id="list-error" class="notice hidden" role="alert">
-    </div>
-    <div class="data-surface">
-      <div id="empty-state" class="empty-state">
-        <h2 id="empty-title">
-          正在读取文件
-        </h2>
-        <p id="empty-copy">
-          文件保留在当前站点。
-        </p>
+    </header>
+    <main>
+      <div id="page-message" class="notice hidden" role="status" aria-live="polite"></div>
+      <button id="open-authentication" class="text-button hidden" type="button">访问令牌</button>
+      <div id="shared-intake" class="transfer-strip hidden" role="status" aria-live="polite">
+        <span id="compact-upload-status">没有待上传文件</span>
+        <div>
+          <button id="pause-upload-compact" class="text-button hidden" type="button">暂停</button>
+          <button id="open-upload-progress" class="text-button" type="button">查看上传</button>
+        </div>
       </div>
-      <div id="table-wrapper" class="table-wrapper hidden">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">
-                文件名
-              </th>
-              <th scope="col">
-                格式
-              </th>
-              <th scope="col">
-                大小
-              </th>
-              <th scope="col">
-                格式状态
-              </th>
-              <th scope="col">
-                <span class="visually-hidden">
-                  操作
-                </span>
-              </th>
-            </tr>
-          </thead>
-          <tbody id="results-body">
-          </tbody>
-        </table>
-      </div>
-      <div class="results-footer">
-        <span id="showing-count">
-          加载中
-        </span>
-        <button id="load-more" class="text-button hidden" type="button">
-          加载更多
-        </button>
-      </div>
-    </div>
-  </section>
-  <section id="workspace-structure" class="workspace-panel" role="tabpanel" aria-labelledby="tab-structure" tabindex="0" hidden>
-    <div class="section-heading">
-      <h1>
-        结构 Schema
-        <span id="schema-group-count" class="count-badge">
-          —
-        </span>
-      </h1>
-      <button id="refresh-schemas" class="button button-secondary" type="button">
-        刷新
-      </button>
-    </div>
-    <div class="workspace-split">
-      <aside class="data-surface schema-sidebar" aria-label="结构分组">
-        <input id="schema-group-search" type="search" placeholder="查找格式或结构" aria-label="查找结构分组" />
-      <p id="schema-groups-status" class="workspace-status" role="status">
-        选择分组查看文件
-      </p>
-      <div id="schema-group-list" class="schema-group-list">
-      </div>
-    </aside>
-    <div class="schema-main">
-      <section class="data-surface schema-file-section" aria-labelledby="schema-files-heading">
+      <section id="batch-errors" class="batch-errors hidden" aria-live="polite">
         <div class="panel-heading">
-          <h2 id="schema-files-heading">
-            关联文件
-          </h2>
-          <span id="schema-files-count" class="count-badge">
-            —
-          </span>
+          <h2>需要重试</h2>
+          <button id="dismiss-errors" class="text-button" type="button">收起</button>
         </div>
-        <p id="schema-files-status" class="workspace-status" role="status">
-          选择左侧分组
-        </p>
-        <div id="schema-file-list" class="schema-file-list">
+        <ul id="error-list"></ul>
+      </section>
+
+      <section id="workspace-files" class="workspace-panel" role="tabpanel" aria-labelledby="tab-files" tabindex="0">
+        <div class="section-heading">
+          <h1>
+            文件
+            <span id="record-count" class="count-badge">0</span>
+          </h1>
+          <button id="refresh-button" class="button button-secondary" type="button">刷新</button>
         </div>
-        <button id="schema-files-more" class="text-button hidden" type="button">
-          加载更多文件
-        </button>
+        <div class="results-toolbar files-toolbar">
+          <input id="search" type="search" placeholder="搜索文件名" aria-label="搜索全部文件名" />
+          <select id="type-filter" aria-label="文件格式">
+            <option value="all">全部格式</option>
+            <option value="pdf">PDF</option>
+            <option value="png">PNG</option>
+            <option value="jpeg">JPEG</option>
+            <option value="docx">DOCX</option>
+            <option value="xlsx">XLSX</option>
+            <option value="pptx">PPTX</option>
+            <option value="json">JSON</option>
+            <option value="csv">CSV</option>
+            <option value="tsv">TSV</option>
+            <option value="text">文本</option>
+            <option value="zip">ZIP</option>
+            <option value="unknown">未知格式</option>
+          </select>
+          <select id="topic-filter" class="hidden" aria-label="文件主题">
+            <option value="all">全部主题</option>
+            <option value="unclassified">证据不足</option>
+            <option value="unsupported">无可分类正文</option>
+            <option value="pending">待分类</option>
+          </select>
+        </div>
+        <div id="list-error" class="notice hidden" role="alert"></div>
+        <div class="data-surface">
+          <div id="empty-state" class="empty-state">
+            <h2 id="empty-title">正在读取文件</h2>
+            <p id="empty-copy">文件保留在当前站点。</p>
+          </div>
+          <div id="table-wrapper" class="table-wrapper hidden">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">文件名</th>
+                  <th scope="col">格式</th>
+                  <th scope="col">大小</th>
+                  <th scope="col">格式状态</th>
+                  <th scope="col">
+                    <span class="visually-hidden">操作</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody id="results-body"></tbody>
+            </table>
+          </div>
+          <div class="results-footer">
+            <span id="showing-count">加载中</span>
+            <button id="load-more" class="text-button hidden" type="button">加载更多</button>
+          </div>
+        </div>
       </section>
-      <section id="schema-inspector" class="data-surface schema-inspector" aria-live="polite">
-        <p class="workspace-status">
-          选择文件，查看字段和依据。
-        </p>
+
+      <section id="workspace-memories" class="workspace-panel" role="tabpanel" aria-labelledby="tab-memories" tabindex="0" hidden>
+        <div class="section-heading">
+          <h1>
+            记忆条目
+            <span id="memories-count" class="count-badge">0</span>
+          </h1>
+          <button id="refresh-memories" class="button button-secondary" type="button">刷新</button>
+        </div>
+        <div id="memories-parent-banner" class="transfer-strip hidden" role="status">
+          <span id="memories-parent-label">正在按来源文件筛选</span>
+          <div>
+            <button id="clear-memories-parent" class="text-button" type="button">显示全部记忆条目</button>
+          </div>
+        </div>
+        <div class="results-toolbar memories-toolbar">
+          <input id="memories-search" type="search" placeholder="搜索对话标题或正文关键词" aria-label="搜索记忆条目" />
+          <select id="memories-format" aria-label="来源格式">
+            <option value="all">全部来源格式</option>
+            <option value="chatgpt_mapping">ChatGPT 对话树</option>
+            <option value="messages_array">Messages 对话数组</option>
+            <option value="jsonl">JSONL 逐行记录</option>
+            <option value="generic_array">通用 JSON 数组</option>
+          </select>
+          <select id="memories-parent-filter" aria-label="所属原文件">
+            <option value="all">全部来源文件</option>
+          </select>
+          <select id="memories-review-filter" aria-label="审核与确定性状态">
+            <option value="all">全部状态</option>
+            <option value="pending">待人工审核</option>
+            <option value="reviewed">已人工裁决</option>
+            <option value="certain">机器已确定</option>
+            <option value="uncertain">证据不足</option>
+            <option value="conflicting">规则冲突</option>
+          </select>
+        </div>
+        <div id="memories-error" class="notice hidden" role="alert"></div>
+        <div class="data-surface">
+          <div id="memories-empty" class="empty-state">
+            <h2 id="memories-empty-title">暂无拆解记忆条目</h2>
+            <p id="memories-empty-copy">上传包含多条对话或记录的 JSON / JSONL 文件后，系统将在只读保留原件的同时自动流式拆解。</p>
+          </div>
+          <div id="memories-table-wrapper" class="table-wrapper hidden">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">对话 / 记忆摘要</th>
+                  <th scope="col">来源与格式</th>
+                  <th scope="col">规模</th>
+                  <th scope="col">条款状态</th>
+                  <th scope="col">
+                    <span class="visually-hidden">操作</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody id="memories-body"></tbody>
+            </table>
+          </div>
+          <div class="results-footer">
+            <span id="memories-showing">等待加载</span>
+            <button id="memories-more" class="text-button hidden" type="button">加载更多</button>
+          </div>
+        </div>
       </section>
-    </div>
-  </div>
-</section>
-<section id="workspace-taxonomy" class="workspace-panel" role="tabpanel" aria-labelledby="tab-taxonomy" tabindex="0" hidden>
-  <div class="section-heading">
-    <h1>
-      <span id="taxonomy-heading">分类规则</span>
-      <span id="taxonomy-version" class="count-badge">
-        —
-      </span>
-    </h1>
-    <button id="refresh-taxonomy" class="button button-secondary" type="button">
-      刷新
-    </button>
-  </div>
-  <p id="taxonomy-note" class="section-note">选择文件查看分类状态，选择规则查看判断条件。</p>
-  <details class="data-surface taxonomy-file-section">
-    <summary>
-      查看文件的分类状态
-      <span id="taxonomy-files-count" class="count-badge">—</span>
-    </summary>
-    <div class="taxonomy-file-controls">
-      <select id="taxonomy-file-select" aria-label="已保存文件">
-        <option value="">暂无文件</option>
-      </select>
-      <button id="taxonomy-files-more" class="text-button hidden" type="button">加载更多</button>
-    </div>
-    <p id="taxonomy-files-status" class="workspace-status" role="status"></p>
-    <div id="taxonomy-file-status" aria-live="polite"></div>
-  </details>
-  <div class="results-toolbar">
-    <input id="taxonomy-search" type="search" placeholder="搜索主题、任务或规则" aria-label="查找分类规则" />
-  <select id="taxonomy-axis" aria-label="规则范围">
-    <option value="all">
-      主题与任务
-    </option>
-    <option value="topics">
-      仅主题
-    </option>
-    <option value="tasks">
-      仅任务
-    </option>
-  </select>
-</div>
-<p id="taxonomy-status" class="workspace-status" role="status">
-  正在读取规则
-</p>
-<div class="taxonomy-layout">
-  <div id="taxonomy-cards" class="data-surface taxonomy-list" aria-label="分类规则列表">
-  </div>
-  <section id="taxonomy-rule-detail" class="data-surface rule-detail" aria-live="polite">
-    <p>
-      选择规则查看纳入和排除条件。
-    </p>
-  </section>
-</div>
-</section>
-</main>
-<dialog id="upload-dialog" class="upload-dialog" aria-labelledby="upload-title">
-  <div class="dialog-header">
-    <h2 id="upload-title">
-      上传文件
-    </h2>
-    <button id="close-upload" class="close-button" type="button" aria-label="关闭上传窗口">
-      ×
-    </button>
-  </div>
-  <div class="upload-content">
-    <div id="drop-zone" class="drop-zone">
-      <h3>
-        拖入文件
-      </h3>
-      <div class="picker-actions">
-        <label class="button button-secondary file-picker" for="file-input">
-          选择文件
-          <input id="file-input" class="visually-hidden" type="file" multiple aria-label="选择文件" />
-      </label>
-      <label class="button button-secondary file-picker" for="directory-input">
-        选择目录
-        <input id="directory-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="选择目录，仅加入 DAT 文件" />
-    </label>
-  </div>
-  <p id="upload-limits">
-    正在读取上传限制
-  </p>
-</div>
-<details class="mapping-panel">
-  <summary>
-    原名映射与续传
-  </summary>
-  <label class="text-button file-picker" for="mapping-input">
-    载入原名映射 JSON
-    <input id="mapping-input" class="visually-hidden" type="file" accept="application/json,.json" aria-label="载入原名映射 JSON" />
-</label>
-<p id="mapping-status">
-  选目录时自动读取映射；映射文件不会上传。
-</p>
-<p>
-  目录仅加入 DAT；其他格式请用“选择文件”。
-</p>
-<button id="forget-sessions" class="text-button" type="button">
-  清除本机续传记录
-</button>
-</details>
-<div id="authentication" class="selection hidden">
-  <label for="api-token">
-    访问令牌
-  </label>
-  <input id="api-token" type="password" autocomplete="off" aria-label="访问令牌" />
-  <button id="apply-api-token" class="button button-secondary" type="button">应用令牌</button>
-<p>
-  令牌只保留在当前页面。
-</p>
-</div>
-<div id="upload-feedback" class="notice hidden" role="status" aria-live="polite"></div>
-<ul id="upload-error-list" class="hidden" aria-label="需要重试的文件"></ul>
-<div id="selection" class="selection hidden">
-  <div class="panel-heading">
-    <span id="selection-count">
-    </span>
-    <button id="clear-selection" class="text-button" type="button">
-      清空队列
-    </button>
-  </div>
-  <ul id="selected-files" class="selected-files">
-  </ul>
-</div>
-<div id="upload-progress" class="upload-progress hidden" role="status" aria-live="polite">
-  <span id="progress-label">
-    上传中
-  </span>
-  <progress id="progress-bar" max="100" value="0" aria-label="上传进度">
-  </progress>
-  <ul id="active-uploads" class="active-uploads">
-  </ul>
-</div>
-<p class="section-note">
-  文件将保存到当前私有站点，原件保持不变。
-</p>
-</div>
-<div class="upload-footer">
-  <span id="upload-hint">
-    选择文件后开始上传
-  </span>
-  <div>
-    <button id="pause-upload" class="button button-secondary hidden" type="button">
-      暂停
-    </button>
-    <button id="upload-button" class="button button-primary" type="button" disabled>
-      上传 / 继续
-    </button>
-  </div>
-</div>
-</dialog>
-<dialog id="detail-dialog" class="detail-drawer" aria-labelledby="detail-title">
-  <div class="dialog-header">
-    <h2 id="detail-title">
-      文件详情
-    </h2>
-    <button id="close-dialog" class="close-button" type="button" aria-label="关闭文件详情">
-      ×
-    </button>
-  </div>
-  <div id="detail-body">
-  </div>
-</dialog>
-</body>
+
+      <section id="workspace-review" class="workspace-panel" role="tabpanel" aria-labelledby="tab-review" tabindex="0" hidden>
+        <div class="section-heading">
+          <h1>
+            待审核队列
+            <span id="review-total-count" class="count-badge">0</span>
+          </h1>
+          <button id="refresh-review" class="button button-secondary" type="button">刷新队列</button>
+        </div>
+        <div class="results-toolbar review-toolbar">
+          <input id="review-search" type="search" placeholder="搜索文件名、记忆标题或条款" aria-label="搜索待审核队列" />
+          <select id="review-status-filter" aria-label="审核状态">
+            <option value="pending">待审核</option>
+            <option value="reviewed">已审核</option>
+            <option value="all">全部记录</option>
+          </select>
+          <select id="review-certainty-filter" aria-label="不确定原因">
+            <option value="all">全部不确定类型</option>
+            <option value="uncertain">证据不足 (uncertain)</option>
+            <option value="conflicting">规则冲突 (conflicting)</option>
+            <option value="unsupported">无正文/不支持 (unsupported)</option>
+          </select>
+          <select id="review-target-filter" aria-label="审核对象类型">
+            <option value="all">文件与记忆条目</option>
+            <option value="file">仅源文件</option>
+            <option value="memory_item">仅记忆子条目</option>
+          </select>
+        </div>
+
+        <section id="review-groups-panel" class="data-surface review-groups-panel hidden" aria-label="批量分组">
+          <div class="panel-heading">
+            <span class="review-groups-title">批量分组（pHash 相似簇 / 同类规则命中）</span>
+            <button id="clear-review-group" class="text-button hidden" type="button">取消分组筛选</button>
+          </div>
+          <div id="review-groups-list" class="pill-row"></div>
+        </section>
+
+        <section id="review-batch-bar" class="data-surface review-batch-bar hidden" aria-label="批量裁决">
+          <div class="panel-heading">
+            <strong id="review-batch-summary">已选批量分组</strong>
+          </div>
+          <div class="batch-controls-row">
+            <select id="review-batch-decision" aria-label="批量裁决决定">
+              <option value="approved">一键确认机器候选 (approved)</option>
+              <option value="overridden">批量改判指定值 (overridden)</option>
+              <option value="unclassifiable">批量标记无法分类 (unclassifiable)</option>
+            </select>
+            <input id="review-batch-value" type="text" placeholder="改判代码或值（如 STEM / screenshot）" aria-label="批量改判值" />
+            <input id="review-batch-note" type="text" placeholder="批量审核备注（可选）" aria-label="批量审核备注" />
+            <button id="submit-batch-review" class="button button-primary" type="button">执行批量裁决</button>
+          </div>
+        </section>
+
+        <div id="review-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+
+        <div id="review-empty" class="data-surface empty-state">
+          <h2 id="review-empty-title">当前没有待审核条目</h2>
+          <p id="review-empty-copy">所有不确定、规则冲突或无文字纯视觉条目均已处理完毕，可前往“定稿导出”生成最终清单与还原包。</p>
+        </div>
+
+        <div id="review-workbench" class="review-workbench hidden">
+          <div class="data-surface review-queue-nav">
+            <div class="review-nav-controls">
+              <button id="review-prev-target" class="button button-secondary" type="button">上一条</button>
+              <span id="review-target-position" class="workspace-status">0 / 0</span>
+              <button id="review-next-target" class="button button-secondary" type="button">下一条</button>
+            </div>
+            <div id="review-targets-strip" class="review-targets-strip" role="listbox" aria-label="待审核对象列表"></div>
+          </div>
+
+          <div class="review-workbench-split">
+            <section class="data-surface review-pane review-preview-pane" aria-labelledby="review-preview-heading">
+              <div class="panel-heading review-pane-header">
+                <div>
+                  <h2 id="review-preview-heading">安全还原预览</h2>
+                  <div id="review-preview-badges" class="pill-row"></div>
+                </div>
+                <div id="review-preview-actions" class="inspector-actions"></div>
+              </div>
+              <div id="review-preview-body" class="review-preview-body"></div>
+            </section>
+
+            <section class="data-surface review-pane review-clauses-pane" aria-labelledby="review-clauses-heading">
+              <div class="panel-heading review-pane-header">
+                <h2 id="review-clauses-heading">待裁决条款</h2>
+                <label class="checkbox-inline" for="review-show-certain">
+                  <input id="review-show-certain" type="checkbox" />
+                  <span>显示已确定条款与审计历史</span>
+                </label>
+              </div>
+              <div id="review-clauses-body" class="review-clauses-body"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="workspace-structure" class="workspace-panel" role="tabpanel" aria-labelledby="tab-structure" tabindex="0" hidden>
+        <div class="section-heading">
+          <h1>
+            结构 Schema
+            <span id="schema-group-count" class="count-badge">—</span>
+          </h1>
+          <button id="refresh-schemas" class="button button-secondary" type="button">刷新</button>
+        </div>
+        <div class="workspace-split">
+          <aside class="data-surface schema-sidebar" aria-label="结构分组">
+            <input id="schema-group-search" type="search" placeholder="查找格式或结构" aria-label="查找结构分组" />
+            <p id="schema-groups-status" class="workspace-status" role="status">选择分组查看文件</p>
+            <div id="schema-group-list" class="schema-group-list"></div>
+          </aside>
+          <div class="schema-main">
+            <section class="data-surface schema-file-section" aria-labelledby="schema-files-heading">
+              <div class="panel-heading">
+                <h2 id="schema-files-heading">关联文件</h2>
+                <span id="schema-files-count" class="count-badge">—</span>
+              </div>
+              <p id="schema-files-status" class="workspace-status" role="status">选择左侧分组</p>
+              <div id="schema-file-list" class="schema-file-list"></div>
+              <button id="schema-files-more" class="text-button hidden" type="button">加载更多文件</button>
+            </section>
+            <section id="schema-inspector" class="data-surface schema-inspector" aria-live="polite">
+              <p class="workspace-status">选择文件，查看字段和依据。</p>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="workspace-taxonomy" class="workspace-panel" role="tabpanel" aria-labelledby="tab-taxonomy" tabindex="0" hidden>
+        <div class="section-heading">
+          <h1>
+            <span id="taxonomy-heading">分类规则</span>
+            <span id="taxonomy-version" class="count-badge">—</span>
+          </h1>
+          <button id="refresh-taxonomy" class="button button-secondary" type="button">刷新</button>
+        </div>
+        <p id="taxonomy-note" class="section-note">选择文件查看分类状态，选择规则查看判断条件。</p>
+        <details class="data-surface taxonomy-file-section">
+          <summary>
+            查看文件的分类状态
+            <span id="taxonomy-files-count" class="count-badge">—</span>
+          </summary>
+          <div class="taxonomy-file-controls">
+            <select id="taxonomy-file-select" aria-label="已保存文件">
+              <option value="">暂无文件</option>
+            </select>
+            <button id="taxonomy-files-more" class="text-button hidden" type="button">加载更多</button>
+          </div>
+          <p id="taxonomy-files-status" class="workspace-status" role="status"></p>
+          <div id="taxonomy-file-status" aria-live="polite"></div>
+        </details>
+
+        <section id="rule-overrides-section" class="data-surface overrides-panel workbench-only" aria-label="本地规则补丁">
+          <div class="panel-heading">
+            <h2>
+              本地规则补丁
+              <span id="overrides-count" class="count-badge">0</span>
+            </h2>
+            <button id="refresh-overrides" class="text-button" type="button">刷新补丁</button>
+          </div>
+          <p class="section-note">在不调用任何大模型的前提下，将新发现的触发词或排除词沉淀到本地规则补丁表，并定向重跑尚未人工裁决的不确定条目。</p>
+          <div class="override-form-row">
+            <select id="override-axis" aria-label="补丁维度">
+              <option value="topic">主题 (topic)</option>
+              <option value="task">任务 (task)</option>
+              <option value="subtype">图片子类型 (subtype)</option>
+            </select>
+            <select id="override-code" aria-label="目标类别代码">
+              <option value="STEM">数理与自然科学 (STEM)</option>
+            </select>
+            <select id="override-strength" aria-label="规则强度">
+              <option value="strong">强命中 (strong)</option>
+              <option value="support">辅助命中 (support)</option>
+              <option value="exclude">排除词 (exclude)</option>
+            </select>
+            <input id="override-term" type="text" placeholder="输入新增关键词或短语" aria-label="规则补丁关键词" />
+            <label class="checkbox-inline" for="override-rerun">
+              <input id="override-rerun" type="checkbox" checked />
+              <span>定向重跑不确定项</span>
+            </label>
+            <button id="create-override-button" class="button button-primary" type="button">添加补丁</button>
+          </div>
+          <div id="override-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+          <div id="overrides-list" class="overrides-list"></div>
+        </section>
+
+        <div class="results-toolbar">
+          <input id="taxonomy-search" type="search" placeholder="搜索主题、任务或规则" aria-label="查找分类规则" />
+          <select id="taxonomy-axis" aria-label="规则范围">
+            <option value="all">主题与任务</option>
+            <option value="topics">仅主题</option>
+            <option value="tasks">仅任务</option>
+          </select>
+        </div>
+        <p id="taxonomy-status" class="workspace-status" role="status">正在读取规则</p>
+        <div class="taxonomy-layout">
+          <div id="taxonomy-cards" class="data-surface taxonomy-list" aria-label="分类规则列表"></div>
+          <section id="taxonomy-rule-detail" class="data-surface rule-detail" aria-live="polite">
+            <p>选择规则查看纳入和排除条件。</p>
+          </section>
+        </div>
+      </section>
+
+      <section id="workspace-export" class="workspace-panel" role="tabpanel" aria-labelledby="tab-export" tabindex="0" hidden>
+        <div class="section-heading">
+          <h1>双轨定稿导出</h1>
+          <button id="refresh-export" class="button button-secondary" type="button">刷新状态</button>
+        </div>
+        <p class="section-note">所有导出均基于只读原件与安全还原缓存非破坏式生成，原始上传目录始终保持 100% 字节不变。</p>
+        <div id="export-summary-cards" class="export-summary-grid"></div>
+        <div class="data-surface export-options-bar">
+          <label class="checkbox-inline" for="export-include-memories">
+            <input id="export-include-memories" type="checkbox" checked />
+            <span>清单中包含拆解后的 JSON / JSONL 记忆子条目及其独立分类条款</span>
+          </label>
+        </div>
+        <div id="export-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+        <div class="export-tracks-grid">
+          <section class="data-surface export-track-card">
+            <h2>轨道一：结构化定稿清单 (Manifest)</h2>
+            <p class="section-note">包含原件 SHA-256、真实格式检测、安全还原步骤链路、Draft 2020-12 分类条款 Schema、可追溯命中证据与最终人工裁决审计链。</p>
+            <div class="inspector-actions">
+              <button id="download-manifest-jsonl" class="button button-primary" type="button">下载定稿 JSONL 清单</button>
+              <button id="download-manifest-json" class="button button-secondary" type="button">下载定稿 JSON 清单</button>
+            </div>
+          </section>
+          <section class="data-surface export-track-card">
+            <h2>轨道二：整理后的还原文件包 (.zip)</h2>
+            <p class="section-note">按定稿主题目录与真实文件扩展名（如 .png、.docx、.xlsx、.pdf、.json）自动重命名整理还原产物，并附带 manifest.jsonl 与 summary.json。</p>
+            <div class="inspector-actions">
+              <button id="download-restored-package" class="button button-primary" type="button">下载整理后的还原文件包 (.zip)</button>
+            </div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <dialog id="upload-dialog" class="upload-dialog" aria-labelledby="upload-title">
+      <div class="dialog-header">
+        <h2 id="upload-title">上传文件</h2>
+        <button id="close-upload" class="close-button" type="button" aria-label="关闭上传窗口">×</button>
+      </div>
+      <div class="upload-content">
+        <div id="drop-zone" class="drop-zone">
+          <h3>拖入文件</h3>
+          <div class="picker-actions">
+            <label class="button button-secondary file-picker" for="file-input">
+              选择文件
+              <input id="file-input" class="visually-hidden" type="file" multiple aria-label="选择文件" />
+            </label>
+            <label class="button button-secondary file-picker" for="directory-input">
+              选择目录
+              <input id="directory-input" class="visually-hidden" type="file" multiple webkitdirectory aria-label="选择目录，仅加入 DAT 文件" />
+            </label>
+          </div>
+          <p id="upload-limits">正在读取上传限制</p>
+        </div>
+        <details class="mapping-panel">
+          <summary>原名映射与续传</summary>
+          <label class="text-button file-picker" for="mapping-input">
+            载入原名映射 JSON
+            <input id="mapping-input" class="visually-hidden" type="file" accept="application/json,.json" aria-label="载入原名映射 JSON" />
+          </label>
+          <p id="mapping-status">选目录时自动读取映射；映射文件不会上传。</p>
+          <p>目录仅加入 DAT；其他格式请用“选择文件”。</p>
+          <button id="forget-sessions" class="text-button" type="button">清除本机续传记录</button>
+        </details>
+        <div id="authentication" class="selection hidden">
+          <label for="api-token">访问令牌</label>
+          <input id="api-token" type="password" autocomplete="off" aria-label="访问令牌" />
+          <button id="apply-api-token" class="button button-secondary" type="button">应用令牌</button>
+          <p>令牌只保留在当前页面。</p>
+        </div>
+        <div id="upload-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+        <ul id="upload-error-list" class="hidden" aria-label="需要重试的文件"></ul>
+        <div id="selection" class="selection hidden">
+          <div class="panel-heading">
+            <span id="selection-count"></span>
+            <button id="clear-selection" class="text-button" type="button">清空队列</button>
+          </div>
+          <ul id="selected-files" class="selected-files"></ul>
+        </div>
+        <div id="upload-progress" class="upload-progress hidden" role="status" aria-live="polite">
+          <span id="progress-label">上传中</span>
+          <progress id="progress-bar" max="100" value="0" aria-label="上传进度"></progress>
+          <ul id="active-uploads" class="active-uploads"></ul>
+        </div>
+        <p class="section-note">文件将保存到当前私有站点，原件保持不变。</p>
+      </div>
+      <div class="upload-footer">
+        <span id="upload-hint">选择文件后开始上传</span>
+        <div>
+          <button id="pause-upload" class="button button-secondary hidden" type="button">暂停</button>
+          <button id="upload-button" class="button button-primary" type="button" disabled>上传 / 继续</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="detail-dialog" class="detail-drawer" aria-labelledby="detail-title">
+      <div class="dialog-header">
+        <h2 id="detail-title">文件详情</h2>
+        <button id="close-dialog" class="close-button" type="button" aria-label="关闭文件详情">×</button>
+      </div>
+      <div id="detail-body"></div>
+    </dialog>
+  </body>
 </html>

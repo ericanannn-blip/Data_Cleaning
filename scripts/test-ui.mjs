@@ -33,17 +33,22 @@ class Element {
   contains(element) { return element === this || this.children.some(child => child.contains?.(element)); }
   showModal() { this.open = true; }
   close() { this.open = false; for(const handler of this.listeners.close||[])handler({target:this}); }
+  click() { this.clicked = true; for(const handler of this.listeners.click||[])handler({target:this,currentTarget:this,preventDefault(){},stopPropagation(){}}); }
+  remove() { this.removed = true; }
   get options() { return this.children; }
 
 }
 
 const elements = new Map();
 const localValues = new Map();
+const appendedBodyNodes = [];
 const context = vm.createContext({
   document: {
     baseURI: 'https://dat-lab.example/preview/',
+    body: { append(node) { appendedBodyNodes.push(node); } },
     addEventListener() {},
     createElement: tag => new Element(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: String(text), children: [] }),
     getElementById(id) {
       if (!elements.has(id)) elements.set(id, new Element());
       return elements.get(id);
@@ -61,6 +66,12 @@ const context = vm.createContext({
 });
 const markup = fs.readFileSync(new URL('../backend/static/index.html', import.meta.url), 'utf8');
 assert.doesNotMatch(markup, /<\/(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)\s*>/i, 'Void HTML elements must not have closing tags.');
+assert.match(markup, /DAT Lab · 文件工作台/);
+for (const tabId of ['tab-files', 'tab-memories', 'tab-review', 'tab-structure', 'tab-taxonomy', 'tab-export']) {
+  assert.ok(markup.includes(`id="${tabId}"`), `Missing workspace tab ${tabId}`);
+}
+assert.doesNotMatch(markup, /\sstyle\s*=/i, 'Strict CSP forbids inline style attributes.');
+assert.doesNotMatch(markup, /<script(?![^>]*\bsrc=)[^>]*>/i, 'Strict CSP forbids inline scripts.');
 const styles = fs.readFileSync(new URL('../backend/static/styles.css', import.meta.url), 'utf8');
 const drawerStyle = styles.match(/\.detail-drawer\s*\{([^}]+)\}/)?.[1];
 assert.ok(drawerStyle, 'File drawer sizing rule must exist.');
@@ -631,4 +642,344 @@ assert.match(textOf(elements.get('upload-error-list')), /failure\.dat：raw requ
 assert.match(elements.get('upload-feedback').textContent, /已保存 2 个文件/);
 assert.ok(elements.get('upload-progress').classes.has('hidden'), 'Finished transfers must not report uploading.');
 
-console.log('PASS: prefixed routes, details and lazy original previews, server filters, schema pagination, bounded chunk resume, duplicate identities, and correct raw upload partial results.');
+// === Workbench: Memories, All-Format Rich Previews, Split-Screen Review, Rule Overrides & Dual-Track Exports ===
+run('state.limits={memory_workbench:true,review_queue:true,dual_export:true,original_preview:true,topic_classification:true,topic_labels:{STEM:"数理与自然科学",SOFTWARE:"软件工程"}};applyWorkbenchCapabilities();');
+assert.equal(elements.get('tab-memories').classes.has('hidden'), false);
+assert.equal(elements.get('tab-review').classes.has('hidden'), false);
+assert.equal(elements.get('tab-export').classes.has('hidden'), false);
+// Roving focus across all 6 tabs when memory_workbench is enabled:
+let wbPrevented = false;
+elements.get('tab-files').listeners.keydown[0]({ key: 'End', preventDefault() { wbPrevented = true; } });
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(wbPrevented, true);
+assert.equal(elements.get('tab-export').focused, true);
+
+// 1) All 9 rich preview kinds + safe evidence keyword highlighting (zero unsafe HTML / <script>)
+function findAllElements(root, predicate, acc = []) {
+  if (predicate(root)) acc.push(root);
+  for (const child of root.children || []) findAllElements(child, predicate, acc);
+  return acc;
+}
+const richHost = new Element('div');
+context.richHost = richHost;
+const previewCases = [
+  {
+    name: 'document',
+    data: {
+      detected_type: 'docx',
+      reverse: { applied: false, status: 'not_needed', steps: [] },
+      structured_preview: {
+        kind: 'document',
+        blocks: [
+          { type: 'heading', text: '微积分复习提纲 <script>alert(1)</script>' },
+          { type: 'paragraph', text: '重点包含梯度下降与傅里叶变换推导。' }
+        ],
+        tables: [{ headers: ['章节', '关键词'], rows: [['第1章', '微积分']] }]
+      }
+    },
+    terms: ['微积分', '梯度下降'],
+    assertFn: () => {
+      assert.equal(findElement(richHost, n => n.tagName === 'SCRIPT'), undefined);
+      const marks = findAllElements(richHost, n => n.tagName === 'MARK');
+      assert.ok(marks.length >= 3, 'Document blocks and tables must highlight evidence terms with <mark>.');
+      assert.match(textOf(richHost), /微积分\s+复习提纲 <script>alert\(1\)<\/script>/);
+    }
+  },
+  {
+    name: 'spreadsheet',
+    data: {
+      detected_type: 'xlsx',
+      structured_preview: {
+        kind: 'spreadsheet',
+        sheets: [
+          { name: 'Summary', headers: ['Metric', 'Value'], rows: [['Revenue', '100']], total_rows: 1, total_cols: 2 },
+          { name: 'Detail', headers: ['Item', 'Note'], rows: [['GPU', 'CUDA kernel']], total_rows: 1, total_cols: 2 }
+        ]
+      }
+    },
+    terms: ['CUDA'],
+    assertFn: () => {
+      const sheetTabs = findAllElements(richHost, n => n.className === 'rich-tab-btn');
+      assert.equal(sheetTabs.length, 2);
+      assert.match(textOf(richHost), /Revenue/);
+      sheetTabs[1].click();
+      assert.match(textOf(richHost), /CUDA\s+kernel/);
+      assert.ok(findAllElements(richHost, n => n.tagName === 'MARK').length >= 1);
+    }
+  },
+  {
+    name: 'presentation',
+    data: {
+      detected_type: 'pptx',
+      structured_preview: {
+        kind: 'presentation',
+        slides: [{ slide_number: 1, title: '架构设计', texts: ['确定性规则引擎'], notes: '无大模型' }]
+      }
+    },
+    terms: ['规则引擎'],
+    assertFn: () => {
+      assert.match(textOf(richHost), /第 1 页 · 架构设计/);
+      assert.match(textOf(richHost), /备注：无大模型/);
+      assert.ok(findAllElements(richHost, n => n.tagName === 'MARK').length >= 1);
+    }
+  },
+  {
+    name: 'pdf',
+    data: {
+      detected_type: 'pdf',
+      media_preview_url: '/files/pdf-1/preview?reversed=1',
+      structured_preview: { kind: 'pdf', pages_preview: [{ page: 1, source: 'tesseract', text: '扫描件正文：线性代数' }] }
+    },
+    terms: ['线性代数'],
+    fetchBody: () => previewResponse('pdf', 'application/pdf', new Uint8Array([37, 80, 68, 70])),
+    assertFn: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(findElement(richHost, n => n.tagName === 'IFRAME'));
+      const ocrTab = findAllElements(richHost, n => n.className === 'rich-tab-btn')[1];
+      ocrTab.click();
+      assert.match(textOf(richHost), /扫描件正文：\s*线性代数/);
+    }
+  },
+  {
+    name: 'image',
+    data: {
+      detected_type: 'jpeg',
+      sub_type: 'screenshot',
+      reverse: { applied: true, status: 'reversed', steps: [{ op: 'xor', key: '0x2a' }], extension: 'jpg', mime_type: 'image/jpeg' },
+      media_preview_url: '/files/img-1/preview?reversed=1',
+      structured_preview: {
+        kind: 'image', subtype: 'screenshot', width: 1280, height: 720, phash: 'aabbccdd11223344',
+        ocr_confidence: 91, ocr_text: 'Traceback error in kernel', qr_codes: [{ type: 'QRCODE', data: 'https://example.invalid/qr' }],
+        exif: { Make: 'TestCam' }, png_text: { Software: 'UnitTest' }
+      }
+    },
+    terms: ['Traceback'],
+    fetchBody: () => previewResponse('image', 'image/jpeg', new Uint8Array([0xff, 0xd8, 0xff])),
+    assertFn: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(findElement(richHost, n => n.tagName === 'IMG')?.src.startsWith('blob:'));
+      const txt = textOf(richHost);
+      assert.match(txt, /XOR 还原\(key=0x2a\) → JPG/);
+      assert.match(txt, /aabbccdd11223344/);
+      assert.match(txt, /https:\/\/example\.invalid\/qr/);
+      assert.match(txt, /TestCam/);
+      assert.ok(findAllElements(richHost, n => n.tagName === 'MARK').length >= 1);
+    }
+  },
+  {
+    name: 'json_memory',
+    data: {
+      detected_type: 'json',
+      structured_preview: {
+        kind: 'json_memory', source_format: 'chatgpt_mapping', item_count: 12,
+        messages: [{ role: 'user', text: '解释反向传播' }, { role: 'assistant', text: '反向传播利用链式法则。' }]
+      }
+    },
+    terms: ['反向传播'],
+    assertFn: () => {
+      assert.match(textOf(richHost), /ChatGPT 对话树/);
+      assert.match(textOf(richHost), /拆解记忆条目：12 条/);
+      assert.ok(findAllElements(richHost, n => n.className?.includes('conversation-card')).length === 2);
+    }
+  },
+  {
+    name: 'media',
+    data: {
+      detected_type: 'mp3',
+      media_preview_url: '/files/aud-1/preview?reversed=1',
+      structured_preview: {
+        kind: 'media', media_type: 'audio',
+        streams: [{ codec_type: 'audio', codec_name: 'mp3', sample_rate: 44100, duration: 12.5, bit_rate: 128000 }]
+      }
+    },
+    terms: [],
+    fetchBody: () => new Response(new Uint8Array([0x49, 0x44, 0x33]), { headers: { 'Content-Type': 'audio/mpeg' } }),
+    assertFn: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(findElement(richHost, n => n.tagName === 'AUDIO')?.controls === true);
+      assert.match(textOf(richHost), /44100 Hz/);
+    }
+  },
+  {
+    name: 'archive',
+    data: {
+      detected_type: 'zip',
+      structured_preview: {
+        kind: 'archive', total_entries: 2,
+        entries: [{ path: 'docs/readme.txt', size: 512, compressed_size: 256 }, { path: 'data/a.csv', size: 1024 }]
+      }
+    },
+    terms: ['readme'],
+    assertFn: () => {
+      assert.match(textOf(richHost), /docs\/\s*readme\s*\.txt/);
+      assert.match(textOf(richHost), /512 B/);
+    }
+  },
+  {
+    name: 'hex',
+    data: {
+      detected_type: 'unknown',
+      structured_preview: {
+        kind: 'hex', entropy: 7.42, printable_ratio: 0.25, file_size: 64,
+        rows: [{ offset: '00000000', hex: 'de ad be ef', ascii: '....' }]
+      }
+    },
+    terms: [],
+    assertFn: () => {
+      const txt = textOf(richHost);
+      assert.match(txt, /信息熵：7\.42/);
+      assert.match(txt, /de ad be ef/);
+    }
+  }
+];
+for (const tc of previewCases) {
+  context.tcData = tc.data;
+  context.tcTerms = tc.terms;
+  if (tc.fetchBody) context.fetch = () => Promise.resolve(tc.fetchBody());
+  const dispose = run('renderRichPreview(richHost, tcData, { fileId: "f-1", fileName: "demo", highlightTerms: tcTerms })');
+  await tc.assertFn();
+  dispose();
+}
+
+// 2) Memories workspace, Split-Screen Review Queue (decision + learn_rule + batch), Rule Overrides, and Dual-Track Exports
+const wbApiCalls = [];
+const wbMemoryItem = {
+  id: 'mem-1', parent_file_id: 'file-json-1', parent_original_name: 'conversations.json',
+  item_index: 0, title: '微积分与梯度讨论', source_format: 'chatgpt_mapping',
+  turn_count: 2, user_char_count: 42, content_sha256: 'abc1234567890def',
+  text_excerpt: '请推导梯度下降', topic_codes: ['STEM'], pending_clause_count: 1, review_status: 'pending',
+  preview: { messages: [{ role: 'user', text: '请推导梯度下降 <script>evil()</script>' }, { role: 'assistant', text: '使用偏导数更新参数。' }] }
+};
+const wbReviewQueue = {
+  total: 2,
+  summary: { pending: 2, reviewed: 0 },
+  groups: [{ batch_group_key: 'phash:cluster-1', label: 'pHash 相似图簇 #1', clause_key: 'image.subtype', count: 2 }],
+  items: [
+    {
+      target_type: 'file', target_id: 'img-xor-1', target_title: 'secret.dat', detected_type: 'jpeg',
+      clause_key: 'image.subtype', certainty: 'uncertain', value: 'unknown', rule_id: 'image-subtype-v1', rule_version: '1.0',
+      batch_group_key: 'phash:cluster-1', evidence: { matched_terms: ['Traceback'] }
+    },
+    {
+      target_type: 'memory_item', target_id: 'mem-1', target_title: '微积分与梯度讨论', source_format: 'chatgpt_mapping',
+      clause_key: 'topic.classification', certainty: 'conflicting', value: 'STEM', rule_id: 'topic-rules-v1', rule_version: '1.0',
+      batch_group_key: 'rule:topic:conflict', evidence: { matched_terms: ['梯度下降'] }
+    }
+  ]
+};
+const wbOverrides = [{ id: 'ovr-1', axis: 'topic', code: 'STEM', strength: 'strong', term: '梯度下降', enabled: true }];
+context.wbApi = async (path, options = {}) => {
+  wbApiCalls.push({ path, method: options.method || 'GET', body: options.body ? JSON.parse(options.body) : null });
+  if (path.startsWith('/memories?')) return { items: [wbMemoryItem], total: 1, limit: 100, offset: 0 };
+  if (path === '/memories/mem-1') return wbMemoryItem;
+  if (path === '/memories/mem-1/clauses') return { clauses: [{ clause_key: 'topic.classification', certainty: 'uncertain', value: 'STEM', rule_id: 'topic-rules-v1', rule_version: '1.0', evidence: { matched_terms: ['梯度下降'] } }] };
+  if (path.startsWith('/reviews/queue?')) return wbReviewQueue;
+  if (path === '/files/img-xor-1/rich-preview') return previewCases.find(c => c.name === 'image').data;
+  if (path === '/reviews/decision') return { ok: true, rerun: { updated_targets: 3 } };
+  if (path === '/reviews/batch') return { ok: true, reviewed_count: 2 };
+  if (path === '/rules/overrides' && (!options.method || options.method === 'GET')) return { overrides: wbOverrides };
+  if (path === '/rules/overrides' && options.method === 'POST') {
+    const created = { id: 'ovr-2', ...JSON.parse(options.body), enabled: true };
+    wbOverrides.push(created);
+    return { override: created, rerun: { updated_targets: 4 } };
+  }
+  if (path.startsWith('/rules/overrides/') && options.method === 'PATCH') {
+    wbOverrides[0].enabled = JSON.parse(options.body).enabled;
+    return { override: wbOverrides[0] };
+  }
+  if (path.startsWith('/files?')) return { files: [schemaFile], total: 5 };
+  if (path === '/taxonomy') return taxonomyData;
+  throw new Error(`Unexpected workbench request ${path}`);
+};
+context.fetch = () => Promise.resolve(previewResponse('image', 'image/jpeg', new Uint8Array([0xff, 0xd8, 0xff])));
+run('api=wbApi;state.apiToken="wb-token";');
+
+// Memories tab & detail drawer
+await run('switchWorkspace("memories")');
+assert.equal(elements.get('memories-body').children.length, 1);
+assert.match(textOf(elements.get('memories-body')), /微积分与梯度讨论/);
+await run('showMemoryDetail("mem-1", detailTrigger)');
+assert.equal(elements.get('detail-dialog').open, true);
+assert.equal(findElement(elements.get('detail-body'), n => n.tagName === 'SCRIPT'), undefined);
+assert.match(textOf(elements.get('detail-body')), /请推导\s*梯度下降/);
+run('$("detail-dialog").close()');
+
+// Split-screen Review tab: left preview + right clause decision + learn_rule + batch adjudication
+await run('switchWorkspace("review")');
+assert.equal(elements.get('review-pending-badge').textContent, '2');
+assert.equal(elements.get('review-pending-badge').classes.has('hidden'), false);
+assert.equal(elements.get('review-workbench').classes.has('hidden'), false);
+await new Promise(resolve => setImmediate(resolve));
+assert.match(textOf(elements.get('review-preview-body')), /XOR 还原\(key=0x2a\) → JPG/);
+assert.ok(findAllElements(elements.get('review-preview-body'), n => n.tagName === 'MARK').length >= 1);
+
+// Submit override + learn_rule on first clause card
+const firstClauseCard = elements.get('review-clauses-body').children[0];
+const cardInputs = findAllElements(firstClauseCard, n => n.tagName === 'INPUT');
+const [valInput, noteInput, learnCheckbox, learnTermInput] = cardInputs;
+valInput.value = 'screenshot';
+noteInput.value = '明显是终端截图';
+learnCheckbox.checked = true;
+learnTermInput.value = 'Traceback';
+const overrideButton = findAllElements(firstClauseCard, n => n.tagName === 'BUTTON').find(b => b.textContent === '改判');
+await click(overrideButton);
+const decisionCall = wbApiCalls.find(c => c.path === '/reviews/decision');
+assert.ok(decisionCall, 'Expected POST /reviews/decision');
+assert.equal(decisionCall.body.decision, 'overridden');
+assert.equal(decisionCall.body.final_value, 'screenshot');
+assert.equal(decisionCall.body.learn_rule.term, 'Traceback');
+assert.equal(decisionCall.body.learn_rule.rerun_uncertain, true);
+
+const el = id => context.document.getElementById(id);
+// Select pHash batch group & execute batch review
+const groupPill = el('review-groups-list').children[0];
+await click(groupPill);
+assert.equal(el('review-batch-bar').classes.has('hidden'), false);
+el('review-batch-decision').value = 'overridden';
+el('review-batch-value').value = 'screenshot';
+el('review-batch-note').value = '整组截图';
+await click(el('submit-batch-review'));
+const batchCall = wbApiCalls.find(c => c.path === '/reviews/batch');
+assert.ok(batchCall, 'Expected POST /reviews/batch');
+assert.equal(batchCall.body.batch_group_key, 'phash:cluster-1');
+assert.equal(batchCall.body.final_value, 'screenshot');
+
+// Rule overrides panel (GET, POST, PATCH)
+await run('loadRuleOverrides()');
+assert.equal(el('overrides-count').textContent, '1');
+el('override-axis').value = 'topic';
+el('override-code').value = 'STEM';
+el('override-strength').value = 'strong';
+el('override-term').value = '拉普拉斯变换';
+el('override-rerun').checked = true;
+await click(el('create-override-button'));
+assert.ok(wbApiCalls.some(c => c.path === '/rules/overrides' && c.method === 'POST' && c.body.term === '拉普拉斯变换'));
+const toggleBtn = findElement(el('overrides-list'), n => n.tagName === 'BUTTON');
+await click(toggleBtn);
+assert.ok(wbApiCalls.some(c => c.path === '/rules/overrides/ovr-1' && c.method === 'PATCH' && c.body.enabled === false));
+
+// Dual-track finalized export authenticated downloads
+const exportRequests = [];
+context.fetch = (url, init) => {
+  exportRequests.push({ url, auth: init.headers.Authorization });
+  return Promise.resolve(new Response('{"ok":true}\n', {
+    headers: { 'Content-Disposition': 'attachment; filename="final-export.jsonl"' }
+  }));
+};
+await run('switchWorkspace("export")');
+assert.equal(el('export-summary-cards').children.length, 4);
+el('export-include-memories').checked = true;
+await click(el('download-manifest-jsonl'));
+await click(el('download-manifest-json'));
+await click(el('download-restored-package'));
+assert.deepEqual(
+  exportRequests.map(r => r.url),
+  [
+    'https://dat-lab.example/preview/exports/manifest?format=jsonl&include_memories=true',
+    'https://dat-lab.example/preview/exports/manifest?format=json&include_memories=true',
+    'https://dat-lab.example/preview/exports/package?include_memories=true'
+  ]
+);
+assert.ok(exportRequests.every(r => r.auth === 'Bearer wb-token'), 'Export downloads must send Bearer token.');
+
+console.log('PASS: prefixed routes, details and lazy original previews, server filters, schema pagination, bounded chunk resume, duplicate identities, raw upload partial results, memories workspace, all 9 rich preview kinds, split-screen review/batch/learn_rule, rule overrides, and dual-track exports.');

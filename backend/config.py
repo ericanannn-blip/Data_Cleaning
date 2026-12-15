@@ -37,6 +37,13 @@ class Settings:
     api_token: str = ""
     ocr_languages: str = "eng"
     archive_bytes: int = 1024 * 1024 * 1024
+    reverse_cache_dir: Path | None = None
+
+    def __post_init__(self):
+        if self.reverse_cache_dir is None:
+            object.__setattr__(self, "reverse_cache_dir", Path(self.database_path).parent / "reverse_cache")
+        elif not isinstance(self.reverse_cache_dir, Path):
+            object.__setattr__(self, "reverse_cache_dir", Path(self.reverse_cache_dir))
 
     @classmethod
     def from_env(cls):
@@ -44,6 +51,7 @@ class Settings:
         token = os.getenv("API_TOKEN", "")
         if os.getenv("APP_ENV", "development") == "production" and len(token) < 32:
             raise ValueError("Production requires an API_TOKEN of at least 32 characters")
+        reverse_cache_env = os.getenv("REVERSE_CACHE_DIR", "").strip()
         return cls(
             database_path=Path(os.getenv("DATABASE_PATH", str(data_dir / "app.db"))),
             upload_dir=Path(os.getenv("UPLOAD_DIR", str(data_dir / "raw"))),
@@ -59,4 +67,5 @@ class Settings:
             api_token=token,
             ocr_languages=os.getenv("OCR_LANGUAGES", "eng"),
             archive_bytes=positive_int("ARCHIVE_BYTES", 1024 * 1024 * 1024),
+            reverse_cache_dir=Path(reverse_cache_env) if reverse_cache_env else None,
         )

@@ -16,8 +16,10 @@ from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
+from .clauses import generate_file_clauses, generate_memory_item_clauses, target_affected_by_override
 from .config import ROOT
 from .extraction import READER_VERSION
+from .extractors import extract_json_memories
 from .topic_classification import POLICY_FINGERPRINT, classify_topic
 
 logger = logging.getLogger(__name__)
@@ -30,7 +32,8 @@ class Worker:
         self.options = {"bytes": settings.inspection_bytes, "rows": settings.sample_rows,
                         "pages": settings.sample_pages, "ocr_languages": settings.ocr_languages,
                         "timeout": settings.parser_timeout, "memory_mb": settings.parser_memory_mb,
-                        "tika_url": os.getenv("TIKA_URL", "")}
+                        "tika_url": os.getenv("TIKA_URL", ""),
+                        "reverse_cache_dir": str(settings.reverse_cache_dir)}
         dependencies = {}
         for name in ("pypdf", "pypdfium2", "Pillow", "openpyxl", "ijson", "defusedxml", "striprtf", "numpy", "h5py", "pyarrow"):
             try:
@@ -47,8 +50,9 @@ class Worker:
                 dependencies[name] = {"path": str(path), "size": stamp.st_size, "mtime_ns": stamp.st_mtime_ns} if stamp else None
             except OSError:
                 dependencies[name] = None
+        policy_options = {k: v for k, v in self.options.items() if k != "reverse_cache_dir"}
         self.policy_key = hashlib.sha256(json.dumps({"reader_version": READER_VERSION, "topic_rules": POLICY_FINGERPRINT,
-                                                   "dependencies": dependencies, **self.options},
+                                                   "dependencies": dependencies, **policy_options},
                                                    sort_keys=True).encode()).hexdigest()
         self.thread = Thread(target=self.run, name="content-reader", daemon=True)
 
@@ -133,7 +137,7 @@ class Worker:
                                        cwd=ROOT, env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
                                        stdout=output, stderr=subprocess.DEVNULL, start_new_session=os.name == "posix")
             deadline = time.monotonic() + self.options["timeout"]
-            code, output_limit = "parser_timeout", 2 * 1024 * 1024
+            code, output_limit = "parser_timeout", self.options.get("output_limit", 2 * 1024 * 1024)
             while not self.stop.is_set() and time.monotonic() < deadline:
                 if os.fstat(output.fileno()).st_size > output_limit:
                     code = "output_limit"
@@ -156,6 +160,151 @@ class Worker:
             if self.stop.is_set():
                 return None
             return {"status": "resource_limit", "error_code": code, "schema": {"candidates": []}}
+
+    def _postprocess_workbench(self, file_id: str, result: dict):
+        file_record = self.storage.get_file(file_id)
+        if not file_record or not isinstance(result, dict):
+            return
+
+        workbench = result.get("workbench") if isinstance(result.get("workbench"), dict) else None
+        stored_items: list[dict] = []
+        if workbench is not None:
+            raw_items = workbench.get("memory_items")
+            if workbench.get("memory_items_truncated"):
+                reverse_info = workbench.get("reverse") if isinstance(workbench.get("reverse"), dict) else {}
+                cache_path_str = reverse_info.get("cache_path")
+                effective_path = (
+                    Path(cache_path_str)
+                    if cache_path_str and Path(cache_path_str).is_file()
+                    else self.storage.raw_path(file_id)
+                )
+                if effective_path.is_file():
+                    try:
+                        extracted = extract_json_memories(effective_path)
+                        raw_items = extracted.get("items") or []
+                    except Exception:
+                        logger.exception("Failed streaming truncated JSON memories for %s", file_id)
+            if isinstance(raw_items, list) and (
+                raw_items or workbench.get("detected_type") in {"json", "jsonl"}
+            ):
+                stored_items = self.storage.replace_memory_items(file_id, raw_items)
+
+        rule_overrides = self.storage.list_rule_overrides(enabled_only=True)
+        existing_phashes = self.storage.list_all_image_phashes()
+        file_clauses = generate_file_clauses(
+            file_record,
+            result,
+            rule_overrides=rule_overrides,
+            existing_phashes=existing_phashes,
+        )
+        self.storage.upsert_item_clauses("file", file_id, file_clauses)
+
+        for item in stored_items:
+            item_clauses = generate_memory_item_clauses(
+                item,
+                parent_file_record=file_record,
+                rule_overrides=rule_overrides,
+            )
+            self.storage.upsert_item_clauses("memory_item", item["id"], item_clauses)
+
+    def _latest_analysis_for_sha(self, sha256: str) -> dict | None:
+        with self.storage.connect() as connection:
+            row = connection.execute(
+                "SELECT result FROM analyses WHERE sha256 = ? AND policy_key = ?",
+                (sha256, self.policy_key),
+            ).fetchone()
+            if row is None:
+                row = connection.execute(
+                    "SELECT result FROM analyses WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
+                    (sha256,),
+                ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def rerun_clauses(self, only_uncertain: bool = True, override: dict | None = None) -> dict:
+        """Re-evaluate clauses from stored analyses & memory_items without re-running OCR or touching reviews."""
+        rule_overrides = self.storage.list_rule_overrides(enabled_only=True)
+        existing_phashes = self.storage.list_all_image_phashes()
+
+        if only_uncertain:
+            candidates = self.storage.list_uncertain_targets_for_rerun()
+            if override is not None:
+                filtered = []
+                for cand in candidates:
+                    if cand.get("extracted_text") is None or target_affected_by_override(
+                        override, cand.get("extracted_text"), cand.get("clauses") or []
+                    ):
+                        filtered.append(cand)
+                candidates = filtered
+        else:
+            candidates = []
+            with self.storage.connect() as connection:
+                for row in connection.execute("SELECT id FROM files ORDER BY created_at ASC, id ASC").fetchall():
+                    candidates.append({"target_type": "file", "target_id": row["id"], "clauses": self.storage.get_target_clauses("file", row["id"])})
+                for row in connection.execute("SELECT id, parent_file_id FROM memory_items ORDER BY created_at ASC, item_index ASC").fetchall():
+                    candidates.append({
+                        "target_type": "memory_item",
+                        "target_id": row["id"],
+                        "parent_file_id": row["parent_file_id"],
+                        "clauses": self.storage.get_target_clauses("memory_item", row["id"]),
+                    })
+
+        rerun_files = 0
+        rerun_memory_items = 0
+        clauses_updated = 0
+        resolved_to_certain = 0
+
+        for cand in candidates:
+            target_type = cand["target_type"]
+            target_id = cand["target_id"]
+            prior_clauses = cand.get("clauses") or self.storage.get_target_clauses(target_type, target_id)
+            prior_uncertain_keys = {
+                c["clause_key"]
+                for c in prior_clauses
+                if c.get("certainty") in {"uncertain", "conflicting"} and not c.get("active_review")
+            }
+
+            if target_type == "file":
+                file_record = self.storage.get_file(target_id)
+                if not file_record:
+                    continue
+                analysis = self._latest_analysis_for_sha(file_record["sha256"])
+                if analysis is None:
+                    continue
+                new_clauses = generate_file_clauses(
+                    file_record,
+                    analysis,
+                    rule_overrides=rule_overrides,
+                    existing_phashes=existing_phashes,
+                )
+                stored = self.storage.upsert_item_clauses("file", target_id, new_clauses)
+                rerun_files += 1
+            elif target_type == "memory_item":
+                mem_item = self.storage.get_memory_item(target_id)
+                if not mem_item:
+                    continue
+                parent_file = self.storage.get_file(mem_item["parent_file_id"])
+                new_clauses = generate_memory_item_clauses(
+                    mem_item,
+                    parent_file_record=parent_file,
+                    rule_overrides=rule_overrides,
+                )
+                stored = self.storage.upsert_item_clauses("memory_item", target_id, new_clauses)
+                rerun_memory_items += 1
+            else:
+                continue
+
+            clauses_updated += len(stored)
+            for clause in stored:
+                if clause["clause_key"] in prior_uncertain_keys and clause.get("certainty") == "certain":
+                    resolved_to_certain += 1
+
+        return {
+            "rerun_targets": rerun_files + rerun_memory_items,
+            "rerun_files": rerun_files,
+            "rerun_memory_items": rerun_memory_items,
+            "clauses_updated": clauses_updated,
+            "resolved_to_certain": resolved_to_certain,
+        }
 
     def run_once(self):
         job = self.claim()
@@ -186,6 +335,7 @@ class Worker:
                                 datetime.now(timezone.utc).isoformat()))
             connection.execute("""UPDATE jobs SET state='completed', lease_until=0, lease_token=NULL,
                 error_code=NULL, updated_at=? WHERE file_id=?""", (time.time(), job["file_id"]))
+        self._postprocess_workbench(job["file_id"], result)
         return True
 
     def run(self):

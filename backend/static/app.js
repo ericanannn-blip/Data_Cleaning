@@ -37,7 +37,25 @@ const state = {
   taxonomyFilesTotal: 0,
   taxonomyRequest: 0,
   taxonomyFilesRequest: 0,
-  taxonomyDetailRequest: 0
+  taxonomyDetailRequest: 0,
+  memories: [],
+  memoriesTotal: 0,
+  memoriesRequest: 0,
+  memoriesParentId: "",
+  memoriesParentName: "",
+  reviewItems: [],
+  reviewTargets: [],
+  reviewGroups: [],
+  reviewSummary: null,
+  reviewTotal: 0,
+  reviewRequest: 0,
+  reviewSelectedIndex: 0,
+  reviewActiveGroup: null,
+  reviewPreviewToken: 0,
+  disposeReviewPreview: null,
+  overrides: [],
+  overridesRequest: 0,
+  exportRequest: 0
 };
 const formatBytes = (bytes) => bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 const formatDate = (value) => new Date(value).toLocaleString(void 0, {
@@ -374,17 +392,24 @@ async function upload() {
     await loadRecords();
     if (state.workspace === "structure") await loadSchemaGroups();
     if (state.workspace === "taxonomy") await loadTaxonomyFiles();
+    if (state.workspace === "memories") await loadMemories();
+    if (state.workspace === "review") await loadReviewQueue();
+    if (state.workspace === "export") await loadExportWorkspace();
+    if (isWorkbenchEnabled()) refreshReviewBadge();
   }
+}
+function isWorkbenchEnabled() {
+  return state.limits?.memory_workbench === true;
 }
 function badge(file) {
   let group = "";
-  if (["pdf", "json", "xml", "html", "sqlite"].includes(file.detected_type))
+  if (["pdf", "json", "xml", "html", "sqlite", "docx", "xlsx", "pptx"].includes(file.detected_type))
     group = "document";
-  if (["zip", "gzip", "bzip2", "xz", "zlib", "7z", "rar"].includes(
+  if (["zip", "gzip", "bzip2", "xz", "zlib", "7z", "rar", "tar"].includes(
     file.detected_type
   ))
     group = "archive";
-  if (["mp3", "mp4", "wav", "flac", "ogg"].includes(file.detected_type))
+  if (["mp3", "mp4", "wav", "flac", "ogg", "webm", "mov", "mkv", "avi"].includes(file.detected_type))
     group = "media";
   if (file.confidence === "unknown") group = "unknown";
   return element(
@@ -426,6 +451,14 @@ function renderRecords() {
       topic.title = text;
       name.append(topic);
     }
+    if (file.workbench_summary) {
+      const wb = file.workbench_summary;
+      const notes = [];
+      if (wb.reverse_status && wb.reverse_status !== "none" && wb.reverse_status !== "not_needed") notes.push(`还原:${wb.reverse_status}`);
+      if (wb.memory_item_count > 0) notes.push(`${wb.memory_item_count} 条记忆`);
+      if (wb.pending_clause_count > 0) notes.push(`${wb.pending_clause_count} 待审核`);
+      if (notes.length) name.append(element("span", "file-topic", notes.join(" · ")));
+    }
     const detected = element("td");
     detected.append(badge(file));
     const status = element("td");
@@ -460,7 +493,7 @@ async function loadRecords(append = false) {
   $("load-more").disabled = true;
   $("list-error").classList.add("hidden");
   try {
-    const params = `limit=100&offset=${append ? state.records.length : 0}${serverFilters && filter.query ? `&q=${encodeURIComponent(filter.query)}` : ""}${serverFilters && filter.type !== "all" ? `&type=${encodeURIComponent(filter.type)}` : ""}${filter.topic !== "all" ? `&topic=${encodeURIComponent(filter.topic)}` : ""}`;
+    const params = `limit=100&offset=${append ? state.records.length : 0}${serverFilters && filter.query ? `&q=${encodeURIComponent(filter.query)}` : ""}${serverFilters && filter.type !== "all" ? `&type=${encodeURIComponent(filter.type)}` : ""}${filter.topic !== "all" ? `&topic=${encodeURIComponent(filter.topic)}` : ""}${isWorkbenchEnabled() ? "&include_workbench=true" : ""}`;
     const data = await api(`/files?${params}`);
     if (token !== state.recordsRequest || (serverFilters && JSON.stringify(filter) !== JSON.stringify(fileFilter()))) return;
     state.records = append ? [...state.records, ...data.files] : data.files;
@@ -555,11 +588,496 @@ function downloadLink(label, path, fallbackName, feedback) {
   return link;
 }
 const previewImageTypes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
+const previewAudioTypes = new Set(["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg", "audio/flac", "audio/webm", "audio/mp4", "audio/aac"]);
+const previewVideoTypes = new Set(["video/mp4", "video/webm", "video/ogg", "video/quicktime"]);
 const previewErrorMessages = {
   410: "原件已无法读取。",
   413: "此文件超过预览大小上限，可以下载原件。",
   415: "此文件格式无法预览，可以下载原件。"
 };
+const certaintyLabels = {
+  certain: "已确定",
+  uncertain: "证据不足",
+  conflicting: "规则冲突",
+  unsupported: "无正文/不支持"
+};
+const reverseStepLabels = {
+  xor: "XOR 还原",
+  xor_decode: "XOR 还原",
+  gzip: "GZIP 解压",
+  bzip2: "BZIP2 解压",
+  xz: "XZ 解压",
+  zlib: "ZLIB 解压",
+  magic_rename: "魔数识别",
+  container_detect: "容器识别"
+};
+const sourceFormatLabels = {
+  chatgpt_mapping: "ChatGPT 对话树",
+  messages_array: "Messages 对话数组",
+  jsonl: "JSONL 逐行记录",
+  generic_array: "通用 JSON 数组"
+};
+const subtypeOptions = [
+  ["photo", "照片 (photo)"],
+  ["screenshot", "截图 (screenshot)"],
+  ["document_scan", "文档扫描 (document_scan)"],
+  ["chart_whiteboard", "图表/白板 (chart_whiteboard)"],
+  ["graphic_icon", "图标/插画 (graphic_icon)"],
+  ["unknown", "未知图片 (unknown)"]
+];
+function textNode(value) {
+  return typeof document.createTextNode === "function" ? document.createTextNode(String(value)) : element("span", "", String(value));
+}
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function appendHighlightedText(container, rawText, terms = []) {
+  const text = String(rawText ?? "");
+  const cleanTerms = [...new Set((terms || []).map((t) => String(t || "").trim()).filter((t) => t.length >= 2))]
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 40);
+  if (!text || !cleanTerms.length) {
+    container.append(textNode(text));
+    return;
+  }
+  const regex = new RegExp(`(${cleanTerms.map(escapeRegExp).join("|")})`, "gi");
+  let lastIndex = 0;
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIndex) container.append(textNode(text.slice(lastIndex, match.index)));
+    container.append(element("mark", "evidence-mark", match[0]));
+    lastIndex = match.index + match[0].length;
+    if (match[0].length === 0) regex.lastIndex++;
+  }
+  if (lastIndex < text.length) container.append(textNode(text.slice(lastIndex)));
+}
+function extractEvidenceTerms(clauses = [], extraTerms = []) {
+  const terms = new Set((extraTerms || []).filter((t) => typeof t === "string" && t.trim().length >= 2));
+  for (const clause of clauses || []) {
+    const ev = clause?.evidence;
+    if (!ev) continue;
+    if (Array.isArray(ev)) {
+      for (const item of ev) {
+        if (typeof item === "string" && item.trim()) terms.add(item.trim());
+        else if (typeof item?.term === "string" && item.term.trim()) terms.add(item.term.trim());
+      }
+    } else if (typeof ev === "object") {
+      for (const list of [ev.terms, ev.matched_terms, ev.matches, ev.label_evidence]) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (typeof item === "string" && item.trim()) terms.add(item.trim());
+          else if (typeof item?.term === "string" && item.term.trim()) terms.add(item.term.trim());
+        }
+      }
+      if (typeof ev.term === "string" && ev.term.trim()) terms.add(ev.term.trim());
+    }
+  }
+  return [...terms];
+}
+function formatReverseStep(step) {
+  if (typeof step === "string") return reverseStepLabels[step] || step;
+  if (!step || typeof step !== "object") return "";
+  const kind = step.op || step.step || step.method || step.type || "";
+  const label = reverseStepLabels[kind] || kind || "安全还原";
+  if (step.key !== void 0) return `${label}(key=${step.key})`;
+  return label;
+}
+function buildReverseBadges(data) {
+  const row = element("div", "pill-row");
+  const reverse = data?.reverse;
+  const detected = String(data?.detected_type || "").toUpperCase();
+  if (reverse?.applied && Array.isArray(reverse.steps) && reverse.steps.length) {
+    const chain = reverse.steps.map(formatReverseStep).filter(Boolean).join(" → ");
+    const target = String(reverse.extension || data?.detected_type || "").replace(/^\./, "").toUpperCase();
+    row.append(element("span", "reverse-badge", `安全还原：${chain}${target ? ` → ${target}` : ""}`));
+  } else if (reverse?.status && reverse.status !== "none" && reverse.status !== "not_needed") {
+    row.append(element("span", "reverse-badge", `还原状态：${reverse.status}`));
+  } else if (detected) {
+    row.append(element("span", "pill", `真实格式：${detected}`));
+  }
+  if (data?.sub_type) row.append(element("span", "pill", `子类型：${data.sub_type}`));
+  for (const flag of (data?.quality_flags || []).slice(0, 6)) {
+    row.append(element("span", "pill", String(flag)));
+  }
+  return row;
+}
+function buildPreviewTable(headers, rows, terms = [], tableClass = "preview-table") {
+  const wrap = element("div", "preview-table-wrap");
+  const table = element("table", tableClass);
+  if (Array.isArray(headers) && headers.length) {
+    const thead = element("thead");
+    const tr = element("tr");
+    for (const h of headers) {
+      const th = element("th");
+      appendHighlightedText(th, h == null ? "" : String(h), terms);
+      tr.append(th);
+    }
+    thead.append(tr);
+    table.append(thead);
+  }
+  const tbody = element("tbody");
+  for (const row of rows || []) {
+    const tr = element("tr");
+    const cells = Array.isArray(row) ? row : [row];
+    for (const cell of cells) {
+      const td = element("td");
+      appendHighlightedText(td, cell == null ? "" : String(cell), terms);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  wrap.append(table);
+  return wrap;
+}
+function buildConversationCards(messages = [], terms = []) {
+  const list = element("div", "conversation-list");
+  if (!messages.length) {
+    list.append(element("p", "workspace-status", "暂无可展示的对话消息。"));
+    return list;
+  }
+  for (const msg of messages) {
+    const role = String(msg?.role || msg?.author || "message").toLowerCase();
+    const card = element("article", `conversation-card role-${role === "user" ? "user" : role === "assistant" ? "assistant" : "other"}`);
+    const header = element("div", "panel-heading");
+    header.append(element("span", "conversation-role", role));
+    if (msg?.timestamp || msg?.create_time) header.append(element("small", "workspace-status", String(msg.timestamp || msg.create_time)));
+    const body = element("p", "doc-paragraph");
+    const contentText = typeof msg === "string" ? msg : (msg?.text ?? msg?.content ?? JSON.stringify(msg));
+    appendHighlightedText(body, contentText, terms);
+    card.append(header, body);
+    list.append(card);
+  }
+  return list;
+}
+function renderRichPreview(container, data, options = {}) {
+  const { fileId = "", fileName = "", highlightTerms = [], isCurrent = () => true, onOpenMemories = null } = options;
+  const terms = [...new Set([...(highlightTerms || []), ...(data?.evidence_terms || [])])];
+  const urls = [];
+  const controllers = [];
+  function dispose() {
+    for (const ctrl of controllers) ctrl.abort();
+    controllers.length = 0;
+    for (const url of urls) URL.revokeObjectURL(url);
+    urls.length = 0;
+  }
+  async function fetchBlobUrl(urlPath, allowedTypes) {
+    const ctrl = new AbortController();
+    controllers.push(ctrl);
+    const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(30000)]);
+    const response = await request(urlPath, { signal, redirect: "error" });
+    if (!isCurrent()) return null;
+    const mime = (response.headers.get("X-Preview-Mime") || response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+    if (allowedTypes && mime && !allowedTypes.has(mime)) {
+      throw new Error(`不支持的预览 MIME：${mime}`);
+    }
+    const bytes = await response.arrayBuffer();
+    if (!isCurrent()) return null;
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime || "application/octet-stream" }));
+    urls.push(blobUrl);
+    return { blobUrl, mime, bytes };
+  }
+
+  container.replaceChildren();
+  const root = element("div", "rich-preview-container");
+  root.append(buildReverseBadges(data));
+  const sp = data?.structured_preview || {};
+  const rawKind = sp.kind || data?.category || "text";
+  const kindAliases = { word: "document", excel: "spreadsheet", ppt: "presentation", json_memories: "json_memory" };
+  const kind = kindAliases[rawKind] || rawKind;
+  const mediaUrl = data?.media_preview_url || (fileId ? `/files/${encodeURIComponent(fileId)}/preview?reversed=1` : "");
+
+  if (kind === "document") {
+    const blocksWrap = element("div", "doc-blocks");
+    for (const block of sp.blocks || []) {
+      const bType = block?.type || "paragraph";
+      const node = element(bType === "heading" ? "h4" : "p", bType === "heading" ? "doc-heading" : "doc-paragraph");
+      appendHighlightedText(node, block?.text ?? "", terms);
+      blocksWrap.append(node);
+    }
+    if (!sp.blocks?.length && sp.text) {
+      const p = element("p", "doc-paragraph");
+      appendHighlightedText(p, sp.text, terms);
+      blocksWrap.append(p);
+    }
+    if (blocksWrap.children.length) root.append(blocksWrap);
+    for (const tbl of sp.tables || []) {
+      root.append(buildPreviewTable(tbl.headers || [], tbl.rows || [], terms));
+    }
+  } else if (kind === "spreadsheet") {
+    const sheets = Array.isArray(sp.sheets) ? sp.sheets : [];
+    if (!sheets.length) {
+      root.append(element("p", "workspace-status", "表格为空或未提取到工作表。"));
+    } else {
+      const tabs = element("div", "rich-preview-tabs");
+      const meta = element("p", "workspace-status");
+      const sheetHost = element("div");
+      const showSheet = (idx) => {
+        const sheet = sheets[idx] || sheets[0];
+        for (let i = 0; i < tabs.children.length; i++) tabs.children[i].setAttribute("aria-selected", String(i === idx));
+        meta.textContent = `工作表：${sheet.name || `Sheet ${idx + 1}`} · 共 ${sheet.total_rows ?? sheet.rows?.length ?? 0} 行 × ${sheet.total_cols ?? sheet.headers?.length ?? 0} 列`;
+        sheetHost.replaceChildren(buildPreviewTable(sheet.headers || [], sheet.rows || [], terms));
+      };
+      sheets.forEach((sheet, idx) => {
+        const btn = element("button", "rich-tab-btn", sheet.name || `Sheet ${idx + 1}`);
+        btn.type = "button";
+        btn.setAttribute("aria-selected", String(idx === 0));
+        btn.addEventListener("click", () => showSheet(idx));
+        tabs.append(btn);
+      });
+      root.append(tabs, meta, sheetHost);
+      showSheet(0);
+    }
+  } else if (kind === "presentation") {
+    const slides = Array.isArray(sp.slides) ? sp.slides : [];
+    if (!slides.length) {
+      root.append(element("p", "workspace-status", "未提取到幻灯片内容。"));
+    } else {
+      for (const slide of slides) {
+        const card = element("article", "slide-card");
+        const heading = element("h4", "", `第 ${slide.slide_number ?? ""} 页${slide.title ? ` · ${slide.title}` : ""}`);
+        card.append(heading);
+        for (const line of slide.texts || []) {
+          const p = element("p", "doc-paragraph");
+          appendHighlightedText(p, line, terms);
+          card.append(p);
+        }
+        if (slide.notes) {
+          const notes = element("p", "slide-notes");
+          appendHighlightedText(notes, `备注：${slide.notes}`, terms);
+          card.append(notes);
+        }
+        root.append(card);
+      }
+    }
+  } else if (kind === "pdf") {
+    const tabs = element("div", "rich-preview-tabs");
+    const pdfBtn = element("button", "rich-tab-btn", "PDF 页面预览");
+    pdfBtn.type = "button";
+    pdfBtn.setAttribute("aria-selected", "true");
+    const ocrBtn = element("button", "rich-tab-btn", `提取 / OCR 文本 (${(sp.pages_preview || []).length} 页)`);
+    ocrBtn.type = "button";
+    ocrBtn.setAttribute("aria-selected", "false");
+    tabs.append(pdfBtn, ocrBtn);
+    const pdfHost = element("div");
+    const ocrHost = element("div", "doc-blocks");
+    ocrHost.hidden = true;
+    for (const page of sp.pages_preview || []) {
+      const card = element("article", "slide-card");
+      card.append(element("strong", "", `第 ${page.page ?? "?"} 页${page.source ? ` · ${page.source}` : ""}`));
+      const p = element("p", "doc-paragraph");
+      appendHighlightedText(p, page.text || "", terms);
+      card.append(p);
+      ocrHost.append(card);
+    }
+    if (!ocrHost.children.length) ocrHost.append(element("p", "workspace-status", "未提取到 PDF 文本或 OCR 内容。"));
+    const loadPdfFrame = async () => {
+      if (navigator.pdfViewerEnabled === false) {
+        pdfHost.replaceChildren(element("p", "preview-status", "此浏览器无法在页面中显示 PDF，可切换查看提取文本或下载原件。"));
+        return;
+      }
+      if (!mediaUrl) return;
+      pdfHost.replaceChildren(element("p", "preview-status", "正在加载 PDF 预览…"));
+      try {
+        const res = await fetchBlobUrl(mediaUrl, new Set(["application/pdf"]));
+        if (!res || !isCurrent()) return;
+        const frame = element("iframe", "original-preview-pdf");
+        frame.title = `PDF 预览：${fileName}`;
+        frame.src = res.blobUrl;
+        pdfHost.replaceChildren(frame);
+      } catch (err) {
+        if (isCurrent()) pdfHost.replaceChildren(element("p", "preview-status", `PDF 预览加载失败：${err.message}`));
+      }
+    };
+    pdfBtn.addEventListener("click", () => {
+      pdfBtn.setAttribute("aria-selected", "true");
+      ocrBtn.setAttribute("aria-selected", "false");
+      pdfHost.hidden = false;
+      ocrHost.hidden = true;
+    });
+    ocrBtn.addEventListener("click", () => {
+      pdfBtn.setAttribute("aria-selected", "false");
+      ocrBtn.setAttribute("aria-selected", "true");
+      pdfHost.hidden = true;
+      ocrHost.hidden = false;
+    });
+    root.append(tabs, pdfHost, ocrHost);
+    loadPdfFrame();
+  } else if (kind === "image") {
+    const imgHost = element("div");
+    const metaPills = element("div", "pill-row");
+    if (sp.subtype) metaPills.append(element("span", "pill", `图片子类型：${sp.subtype}`));
+    if (sp.width && sp.height) metaPills.append(element("span", "pill", `${sp.width} × ${sp.height}`));
+    if (sp.phash) metaPills.append(element("span", "pill mono", `pHash: ${sp.phash}`));
+    if (sp.ocr_confidence != null) metaPills.append(element("span", "pill", `OCR 置信度：${sp.ocr_confidence}`));
+    if (metaPills.children.length) root.append(metaPills);
+    root.append(imgHost);
+    if (mediaUrl) {
+      imgHost.replaceChildren(element("p", "preview-status", "正在加载图片预览…"));
+      fetchBlobUrl(mediaUrl, previewImageTypes).then((res) => {
+        if (!res || !isCurrent()) return;
+        const img = element("img", "original-preview-image");
+        img.alt = `图片预览：${fileName}`;
+        img.src = res.blobUrl;
+        imgHost.replaceChildren(img);
+      }).catch((err) => {
+        if (isCurrent()) imgHost.replaceChildren(element("p", "preview-status", `图片预览加载失败：${err.message}`));
+      });
+    }
+    if (Array.isArray(sp.qr_codes) && sp.qr_codes.length) {
+      const qrBox = element("div", "slide-card");
+      qrBox.append(element("strong", "", `检测到 ${sp.qr_codes.length} 个二维码 / 条码`));
+      const ul = element("ul");
+      for (const qr of sp.qr_codes) {
+        const li = element("li", "mono");
+        appendHighlightedText(li, typeof qr === "string" ? qr : `${qr.type || "QR"}: ${qr.data || JSON.stringify(qr)}`, terms);
+        ul.append(li);
+      }
+      qrBox.append(ul);
+      root.append(qrBox);
+    }
+    const exifEntries = Object.entries({ ...(sp.exif || {}), ...(sp.png_text || {}) });
+    if (exifEntries.length) {
+      const details = element("details", "schema-details");
+      details.append(element("summary", "", `EXIF / PNG 元数据 (${exifEntries.length} 项)`), buildPreviewTable(["字段", "值"], exifEntries.map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]), terms));
+      root.append(details);
+    }
+    if (sp.ocr_text) {
+      const ocrBox = element("div", "doc-blocks");
+      ocrBox.append(element("strong", "", "OCR 识别文本"));
+      const pre = element("pre", "original-preview-text");
+      appendHighlightedText(pre, sp.ocr_text, terms);
+      ocrBox.append(pre);
+      root.append(ocrBox);
+    }
+  } else if (kind === "json_memory") {
+    const info = element("div", "pill-row");
+    if (sp.source_format) info.append(element("span", "pill", `格式：${sourceFormatLabels[sp.source_format] || sp.source_format}`));
+    if (sp.item_count != null) info.append(element("span", "pill", `拆解记忆条目：${sp.item_count} 条`));
+    root.append(info);
+    if (fileId && typeof onOpenMemories === "function") {
+      const jump = element("button", "button button-secondary", "在「记忆条目」中查看全部子条目");
+      jump.type = "button";
+      jump.addEventListener("click", () => onOpenMemories(fileId, fileName));
+      root.append(jump);
+    }
+    const msgs = Array.isArray(sp.messages) ? sp.messages : Array.isArray(sp.sample_messages) ? sp.sample_messages : [];
+    if (msgs.length) {
+      root.append(buildConversationCards(msgs, terms));
+    } else if (Array.isArray(sp.items) && sp.items.length) {
+      const sampleMsgs = sp.items.flatMap((it) => Array.isArray(it.messages) ? it.messages : [{ role: it.title || "item", text: it.excerpt || it.text || JSON.stringify(it) }]);
+      root.append(buildConversationCards(sampleMsgs.slice(0, 30), terms));
+    }
+  } else if (kind === "media") {
+    const mediaHost = element("div");
+    root.append(mediaHost);
+    const isVideo = sp.media_type === "video" || (data?.reverse?.mime_type || "").startsWith("video/");
+    if (mediaUrl) {
+      mediaHost.replaceChildren(element("p", "preview-status", "正在加载音视频流…"));
+      fetchBlobUrl(mediaUrl, isVideo ? previewVideoTypes : new Set([...previewAudioTypes, ...previewVideoTypes])).then((res) => {
+        if (!res || !isCurrent()) return;
+        const player = element(res.mime.startsWith("video/") || isVideo ? "video" : "audio", "media-player");
+        player.controls = true;
+        player.src = res.blobUrl;
+        mediaHost.replaceChildren(player);
+      }).catch((err) => {
+        if (isCurrent()) mediaHost.replaceChildren(element("p", "preview-status", `音视频预览加载失败：${err.message}`));
+      });
+    }
+    if (Array.isArray(sp.streams) && sp.streams.length) {
+      const rows = sp.streams.map((s) => [
+        s.codec_type || "",
+        s.codec_name || "",
+        s.width && s.height ? `${s.width}×${s.height}` : (s.sample_rate ? `${s.sample_rate} Hz` : "—"),
+        s.duration != null ? `${s.duration}s` : "—",
+        s.bit_rate ? `${s.bit_rate} bps` : "—"
+      ]);
+      root.append(buildPreviewTable(["流类型", "编码", "规格", "时长", "码率"], rows, terms));
+    }
+  } else if (kind === "archive") {
+    const entries = Array.isArray(sp.entries) ? sp.entries : [];
+    root.append(element("p", "workspace-status", `压缩包安全目录树 · 共 ${sp.total_entries ?? entries.length} 项（仅列举元数据，不解压执行）`));
+    const tree = element("div", "archive-tree");
+    for (const entry of entries) {
+      const itemPath = String(entry?.path || entry?.name || entry || "");
+      const depth = Math.max(0, itemPath.split("/").filter(Boolean).length - 1);
+      const row = element("div", "archive-entry");
+      const nameNode = element("span");
+      appendHighlightedText(nameNode, `${"  ".repeat(depth)}${itemPath}`, terms);
+      const sizeText = entry?.size != null ? `${formatBytes(entry.size)}${entry.compressed_size != null ? ` (压缩 ${formatBytes(entry.compressed_size)})` : ""}` : "";
+      row.append(nameNode, element("span", "workspace-status", sizeText));
+      tree.append(row);
+    }
+    root.append(tree);
+  } else if (kind === "hex") {
+    const stats = element("div", "pill-row");
+    if (sp.entropy != null) stats.append(element("span", "pill", `信息熵：${sp.entropy}`));
+    if (sp.printable_ratio != null) stats.append(element("span", "pill", `可打印比例：${Math.round(sp.printable_ratio * 100)}%`));
+    if (sp.file_size != null) stats.append(element("span", "pill", `总大小：${formatBytes(sp.file_size)}`));
+    if (stats.children.length) root.append(stats);
+    const hexRows = (sp.rows || sp.lines || []).map((r) => Array.isArray(r) ? r : [r.offset || "", r.hex || "", r.ascii || ""]);
+    if (hexRows.length) {
+      root.append(buildPreviewTable(["偏移 (Offset)", "十六进制 (Hex)", "ASCII"], hexRows, terms, "preview-table hex-table"));
+    } else if (sp.hex_dump) {
+      const pre = element("pre", "original-preview-text mono");
+      appendHighlightedText(pre, sp.hex_dump, terms);
+      root.append(pre);
+    }
+  } else {
+    const pre = element("pre", "original-preview-text");
+    appendHighlightedText(pre, sp.text || sp.excerpt || data?.extracted_text || "无可展示的预览正文。", terms);
+    root.append(pre);
+  }
+
+  container.append(root);
+  return dispose;
+}
+function formatClauseValue(val) {
+  if (val == null) return "（空）";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) return val.map((item) => typeof item === "object" ? (item.code || item.label || JSON.stringify(item)) : String(item)).join("、") || "（空）";
+  if (typeof val === "object") {
+    if (val.code) return `${topicLabel(val.code)} (${val.code})`;
+    if (val.label) return String(val.label);
+    return JSON.stringify(val);
+  }
+  return String(val);
+}
+function renderClauseSummaryList(clauses = [], { onOpenReview = null } = {}) {
+  const section = element("section", "inspector-section");
+  section.append(element("h3", "", `分类条款 (${clauses.length})`));
+  if (!clauses.length) {
+    section.append(element("p", "workspace-status", "尚未生成条款记录。"));
+    return section;
+  }
+  let pendingCount = 0;
+  for (const clause of clauses) {
+    const card = element("div", "clause-card");
+    const header = element("div", "clause-header");
+    const certainty = clause.certainty || "uncertain";
+    const effStatus = clause.effective_status || certainty;
+    if (["uncertain", "conflicting", "unsupported"].includes(certainty) && !clause.active_review) pendingCount++;
+    header.append(
+      element("strong", "mono", clause.clause_key),
+      element("span", `certainty-badge certainty-${certainty}`, certaintyLabels[certainty] || certainty)
+    );
+    const valNode = element("p", "clause-value", `生效值：${formatClauseValue(clause.effective_value !== void 0 ? clause.effective_value : clause.value)}`);
+    const metaText = [
+      clause.rule_id ? `规则 ${clause.rule_id}` : "",
+      clause.rule_version ? `v${clause.rule_version}` : "",
+      clause.active_review ? `人工裁决：${clause.active_review.decision}` : `状态：${effStatus}`
+    ].filter(Boolean).join(" · ");
+    card.append(header, valNode, element("p", "clause-meta", metaText));
+    section.append(card);
+  }
+  if (pendingCount > 0 && typeof onOpenReview === "function") {
+    const btn = element("button", "button button-secondary", `前往待审核队列处理 (${pendingCount} 项待裁决)`);
+    btn.type = "button";
+    btn.addEventListener("click", onOpenReview);
+    section.append(btn);
+  }
+  return section;
+}
 function originalPreview(path, file, isCurrent) {
   const button = element("button", "button button-secondary", "预览原件");
   button.id = "toggle-original-preview";
@@ -577,9 +1095,12 @@ function originalPreview(path, file, isCurrent) {
 
   let controller = null;
   let objectUrl = null;
+  let disposeRich = null;
   function release() {
     controller?.abort();
     controller = null;
+    disposeRich?.();
+    disposeRich = null;
     content.replaceChildren();
     if (objectUrl) URL.revokeObjectURL(objectUrl);
     objectUrl = null;
@@ -597,6 +1118,49 @@ function originalPreview(path, file, isCurrent) {
       content.append(retryButton);
     }
   }
+  async function loadLegacy(pending, stillOpen) {
+    const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
+    const response = await request(`${path}/preview`, { signal, redirect: "error" });
+    const kind = response.headers.get("X-Preview-Kind");
+    const mime = response.headers.get("X-Preview-Mime");
+    const truncated = response.headers.get("X-Preview-Truncated") === "1";
+    if (!((kind === "image" && previewImageTypes.has(mime)) || (kind === "pdf" && mime === "application/pdf") || (kind === "text" && mime === "text/plain"))) {
+      throw new Error("服务器未返回可预览的文件内容。");
+    }
+    if (!stillOpen()) return;
+    if (kind === "pdf" && navigator.pdfViewerEnabled === false) {
+      await response.body?.cancel();
+      if (stillOpen()) status.textContent = "此浏览器无法在页面中显示 PDF，可以下载原件。";
+      return;
+    }
+    const bytes = await response.arrayBuffer();
+    if (!stillOpen()) return;
+    status.textContent = truncated ? `仅展示原件开头的 ${formatBytes(bytes.byteLength)} 数据。` : "";
+    if (kind === "text") {
+      const encoding = response.headers.get("X-Preview-Encoding") || "utf-8";
+      const text = new TextDecoder(encoding).decode(bytes, { stream: truncated });
+      const pre = element("pre", "original-preview-text", text);
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", "原件文本");
+      content.append(pre);
+      return;
+    }
+    objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+    if (kind === "image") {
+      const image = element("img", "original-preview-image");
+      image.alt = `原件预览：${file.original_name}`;
+      image.addEventListener("error", () => {
+        if (stillOpen()) showError(new Error("无法显示图片，可以下载原件。"));
+      });
+      image.src = objectUrl;
+      content.append(image);
+    } else {
+      const frame = element("iframe", "original-preview-pdf");
+      frame.title = `PDF 原件预览：${file.original_name}`;
+      frame.src = objectUrl;
+      content.append(frame, element("p", "preview-status", "如果页面内未显示 PDF，可下载原件。"));
+    }
+  }
   async function load() {
     release();
     const pending = new AbortController();
@@ -604,47 +1168,28 @@ function originalPreview(path, file, isCurrent) {
     status.textContent = "正在读取原件预览…";
     const stillOpen = () => isCurrent() && controller === pending && !panel.hidden;
     try {
-      const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
-      const response = await request(`${path}/preview`, { signal, redirect: "error" });
-      const kind = response.headers.get("X-Preview-Kind");
-      const mime = response.headers.get("X-Preview-Mime");
-      const truncated = response.headers.get("X-Preview-Truncated") === "1";
-      if (!((kind === "image" && previewImageTypes.has(mime)) || (kind === "pdf" && mime === "application/pdf") || (kind === "text" && mime === "text/plain"))) {
-        throw new Error("服务器未返回可预览的文件内容。");
+      if (isWorkbenchEnabled()) {
+        try {
+          const signal = AbortSignal.any([pending.signal, AbortSignal.timeout(30000)]);
+          const rich = await api(`${path}/rich-preview`, { signal });
+          if (!stillOpen()) return;
+          status.textContent = "";
+          disposeRich = renderRichPreview(content, rich, {
+            fileId: file.id,
+            fileName: file.original_name,
+            isCurrent: stillOpen,
+            onOpenMemories: (fid, fname) => {
+              $("detail-dialog").close();
+              openMemoriesForFile(fid, fname);
+            }
+          });
+          return;
+        } catch (richError) {
+          if (!stillOpen()) return;
+          if (richError.status !== 404 && richError.status !== 501) throw richError;
+        }
       }
-      if (!stillOpen()) return;
-      if (kind === "pdf" && navigator.pdfViewerEnabled === false) {
-        await response.body?.cancel();
-        if (stillOpen()) status.textContent = "此浏览器无法在页面中显示 PDF，可以下载原件。";
-        return;
-      }
-      const bytes = await response.arrayBuffer();
-      if (!stillOpen()) return;
-      status.textContent = truncated ? `仅展示原件开头的 ${formatBytes(bytes.byteLength)} 数据。` : "";
-      if (kind === "text") {
-        const encoding = response.headers.get("X-Preview-Encoding") || "utf-8";
-        const text = new TextDecoder(encoding).decode(bytes, { stream: truncated });
-        const pre = element("pre", "original-preview-text", text);
-        pre.tabIndex = 0;
-        pre.setAttribute("aria-label", "原件文本");
-        content.append(pre);
-        return;
-      }
-      objectUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
-      if (kind === "image") {
-        const image = element("img", "original-preview-image");
-        image.alt = `原件预览：${file.original_name}`;
-        image.addEventListener("error", () => {
-          if (stillOpen()) showError(new Error("无法显示图片，可以下载原件。"));
-        });
-        image.src = objectUrl;
-        content.append(image);
-      } else {
-        const frame = element("iframe", "original-preview-pdf");
-        frame.title = `PDF 原件预览：${file.original_name}`;
-        frame.src = objectUrl;
-        content.append(frame, element("p", "preview-status", "如果页面内未显示 PDF，可下载原件。"));
-      }
+      await loadLegacy(pending, stillOpen);
     } catch (error) {
       if (stillOpen()) showError(error);
     }
@@ -702,7 +1247,7 @@ async function showDetails(id, trigger = document.activeElement) {
   const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
   const path = `/files/${encodeURIComponent(id)}`;
   try {
-    const file = await api(path);
+    const file = await api(isWorkbenchEnabled() ? `${path}?include_workbench=true` : path);
     if (!isCurrent()) return;
     $("detail-title").textContent = file.original_name;
     const target = $("detail-body");
@@ -717,14 +1262,24 @@ async function showDetails(id, trigger = document.activeElement) {
     const actions = element("div", "detail-actions");
     const feedback = element("p", "detail-notice");
     feedback.setAttribute("role", "status");
-    const preview = state.limits?.original_preview ? originalPreview(path, file, isCurrent) : null;
+    const preview = (state.limits?.original_preview || isWorkbenchEnabled()) ? originalPreview(path, file, isCurrent) : null;
     if (preview) {
       actions.append(preview.button);
       state.disposeDetailPreview = preview.close;
     }
+    if (file.workbench_summary?.memory_item_count > 0) {
+      const jumpMem = element("button", "button button-secondary", `查看拆解记忆条目 (${file.workbench_summary.memory_item_count})`);
+      jumpMem.type = "button";
+      jumpMem.addEventListener("click", () => {
+        $("detail-dialog").close();
+        openMemoriesForFile(file.id, file.original_name);
+      });
+      actions.append(jumpMem);
+    }
     for (const [label, suffix, fallback] of [["下载原件", "/download", file.original_name], ["按格式下载", "/download?name=detected", file.original_name], ["下载 Schema", "/schemas?download=1", `${id}.schema.json`]]) {
       actions.append(downloadLink(label, path + suffix, fallback, feedback));
     }
+    const clausesPanel = element("div");
     const analysisPanel = element("div");
     analysisPanel.setAttribute("aria-live", "polite");
     const refresh = element("button", "text-button", "刷新分析");
@@ -744,6 +1299,21 @@ async function showDetails(id, trigger = document.activeElement) {
         refresh.disabled = false;
         reprocess.disabled = false;
       }
+      if (isWorkbenchEnabled() && isCurrent()) {
+        try {
+          const clauseData = await api(`${path}/clauses`);
+          if (isCurrent()) {
+            const list = clauseData.clauses || [...(clauseData.universal || []), ...(clauseData.type_specific || [])];
+            clausesPanel.replaceChildren(renderClauseSummaryList(list, {
+              onOpenReview: () => {
+                $("detail-dialog").close();
+                switchWorkspace("review");
+              }
+            }));
+          }
+        } catch {
+        }
+      }
     };
     refresh.addEventListener("click", () => loadAnalysis());
     reprocess.addEventListener("click", () => loadAnalysis(true));
@@ -751,14 +1321,25 @@ async function showDetails(id, trigger = document.activeElement) {
     if (state.limits?.reprocess) actions.append(reprocess);
     target.append(summary, actions, feedback);
     if (preview) target.append(preview.panel);
+    if (isWorkbenchEnabled()) target.append(clausesPanel);
     target.append(analysisPanel);
     await loadAnalysis();
   } catch (error) {
     if (token === state.detailToken && $("detail-dialog").open) $("detail-body").replaceChildren(element("p", "dialog-message", error.message));
   }
 }
-const workspaceModes = ["files", "structure", "taxonomy"];
+const workspaceModes = ["files", "memories", "review", "structure", "taxonomy", "export"];
+const legacyWorkspaceModes = ["files", "structure", "taxonomy"];
 const workspacePreferenceKey = "dat-lab-workspace-v1";
+function visibleWorkspaceModes() {
+  return isWorkbenchEnabled() ? workspaceModes : legacyWorkspaceModes;
+}
+function applyWorkbenchCapabilities() {
+  const enabled = isWorkbenchEnabled();
+  for (const id of ["tab-memories", "tab-review", "tab-export", "rule-overrides-section"]) {
+    $(id).classList.toggle("hidden", !enabled);
+  }
+}
 function rememberedWorkspace() {
   try {
     const mode = localStorage.getItem(workspacePreferenceKey);
@@ -769,6 +1350,10 @@ function rememberedWorkspace() {
 }
 async function switchWorkspace(mode, { load = true, focus = false } = {}) {
   if (!workspaceModes.includes(mode)) mode = "files";
+  if (state.workspace === "review" && mode !== "review") {
+    state.disposeReviewPreview?.();
+    state.disposeReviewPreview = null;
+  }
   state.workspace = mode;
   for (const value of workspaceModes) {
     const selected = value === mode, tab = $(`tab-${value}`), panel = $(`workspace-${value}`);
@@ -783,19 +1368,28 @@ async function switchWorkspace(mode, { load = true, focus = false } = {}) {
   if (focus) $(`tab-${mode}`).focus();
   if (!load) return;
   if (mode === "structure") await loadSchemaGroups();
-  if (mode === "taxonomy") await Promise.all([loadTaxonomy(), loadTaxonomyFiles()]);
+  if (mode === "taxonomy") {
+    const tasks = [loadTaxonomy(), loadTaxonomyFiles()];
+    if (isWorkbenchEnabled()) tasks.push(loadRuleOverrides());
+    await Promise.all(tasks);
+  }
+  if (mode === "memories") await loadMemories();
+  if (mode === "review") await loadReviewQueue();
+  if (mode === "export") await loadExportWorkspace();
 }
 function wireWorkspaceTabs() {
   for (const mode of workspaceModes) {
     const tab = $(`tab-${mode}`);
     tab.addEventListener("click", () => switchWorkspace(mode));
     tab.addEventListener("keydown", (event) => {
-      const index = workspaceModes.indexOf(mode);
+      const visible = visibleWorkspaceModes();
+      const index = visible.indexOf(mode);
+      if (index === -1) return;
       let next;
-      if (event.key === "ArrowRight") next = workspaceModes[(index + 1) % workspaceModes.length];
-      if (event.key === "ArrowLeft") next = workspaceModes[(index + workspaceModes.length - 1) % workspaceModes.length];
-      if (event.key === "Home") next = workspaceModes[0];
-      if (event.key === "End") next = workspaceModes[workspaceModes.length - 1];
+      if (event.key === "ArrowRight") next = visible[(index + 1) % visible.length];
+      if (event.key === "ArrowLeft") next = visible[(index + visible.length - 1) % visible.length];
+      if (event.key === "Home") next = visible[0];
+      if (event.key === "End") next = visible[visible.length - 1];
       if (next) {
         event.preventDefault();
         switchWorkspace(next, { focus: true });
@@ -1147,15 +1741,781 @@ async function inspectTaxonomyFile(id) {
     if (token === state.taxonomyDetailRequest && state.workspace === "taxonomy") $("taxonomy-file-status").replaceChildren(element("p", "workspace-status", `读取失败：${error.message} 再次选择文件可重试。`));
   }
 }
+async function openMemoriesForFile(fileId, fileName = "") {
+  state.memoriesParentId = fileId || "";
+  state.memoriesParentName = fileName || "";
+  if (fileId) {
+    const select = $("memories-parent-filter");
+    if (!Array.from(select.options || []).some((opt) => opt.value === fileId)) {
+      const opt = element("option", "", fileName || fileId);
+      opt.value = fileId;
+      select.append(opt);
+    }
+    select.value = fileId;
+  }
+  await switchWorkspace("memories");
+}
+function renderMemories() {
+  const body = $("memories-body");
+  body.replaceChildren();
+  const hasParent = !!state.memoriesParentId;
+  $("memories-parent-banner").classList.toggle("hidden", !hasParent);
+  if (hasParent) $("memories-parent-label").textContent = `正在按来源文件筛选：${state.memoriesParentName || state.memoriesParentId}`;
+  for (const item of state.memories) {
+    const row = element("tr");
+    const titleCell = element("td");
+    const title = element("span", "filename-text", item.title || `条目 #${item.item_index ?? item.id}`);
+    title.title = item.title || item.id;
+    titleCell.append(title);
+    if (item.text_excerpt) titleCell.append(element("span", "memory-excerpt", item.text_excerpt));
+
+    const sourceCell = element("td");
+    sourceCell.append(element("span", "type-badge document", sourceFormatLabels[item.source_format] || item.source_format || "JSON"));
+    if (item.parent_original_name) sourceCell.append(element("span", "file-topic", item.parent_original_name));
+
+    const sizeCell = element("td", "", `${item.turn_count ?? 0} 轮 · ${item.user_char_count ?? 0} 字`);
+
+    const statusCell = element("td");
+    const topics = (item.topic_codes || []).map(topicLabel);
+    const statusParts = [];
+    if (topics.length) statusParts.push(topics.join("、"));
+    if (item.pending_clause_count > 0) statusParts.push(`${item.pending_clause_count} 待审核`);
+    else statusParts.push(item.review_status === "reviewed" ? "已人工裁决" : "已确定");
+    statusCell.append(element("span", `status${item.pending_clause_count > 0 ? " review" : ""}`, statusParts.join(" · ")));
+
+    const actionCell = element("td");
+    const btn = element("button", "detail-button", "查看");
+    btn.type = "button";
+    btn.setAttribute("aria-label", `查看记忆条目 ${item.title || item.id}`);
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      showMemoryDetail(item.id, btn);
+    });
+    actionCell.append(btn);
+    row.addEventListener("click", () => showMemoryDetail(item.id, btn));
+    row.append(titleCell, sourceCell, sizeCell, statusCell, actionCell);
+    body.append(row);
+  }
+  $("memories-table-wrapper").classList.toggle("hidden", !state.memories.length);
+  $("memories-empty").classList.toggle("hidden", !!state.memories.length);
+  $("memories-showing").textContent = `已显示 ${state.memories.length} / ${state.memoriesTotal} 条记忆`;
+  $("memories-more").classList.toggle("hidden", state.memories.length >= state.memoriesTotal);
+}
+async function loadMemories(append = false) {
+  const token = ++state.memoriesRequest;
+  $("refresh-memories").disabled = true;
+  $("memories-more").disabled = true;
+  $("memories-error").classList.add("hidden");
+  try {
+    const params = new URLSearchParams({ limit: "100", offset: String(append ? state.memories.length : 0) });
+    const q = $("memories-search").value.trim();
+    const fmt = $("memories-format").value;
+    const parentId = state.memoriesParentId || ($("memories-parent-filter").value !== "all" ? $("memories-parent-filter").value : "");
+    const rev = $("memories-review-filter").value;
+    if (q) params.set("q", q);
+    if (fmt && fmt !== "all") params.set("source_format", fmt);
+    if (parentId) params.set("parent_file_id", parentId);
+    if (rev === "pending" || rev === "reviewed") params.set("review_state", rev);
+    else if (["certain", "uncertain", "conflicting"].includes(rev)) params.set("certainty", rev);
+    const data = await api(`/memories?${params}`);
+    if (token !== state.memoriesRequest) return;
+    const incoming = Array.isArray(data.items) ? data.items : [];
+    state.memories = append ? [...state.memories, ...incoming] : incoming;
+    state.memoriesTotal = data.total ?? state.memories.length;
+    $("memories-count").textContent = state.memoriesTotal;
+    const parentSelect = $("memories-parent-filter");
+    for (const item of state.memories) {
+      if (item.parent_file_id && !Array.from(parentSelect.options || []).some((opt) => opt.value === item.parent_file_id)) {
+        const opt = element("option", "", item.parent_original_name || item.parent_file_id);
+        opt.value = item.parent_file_id;
+        parentSelect.append(opt);
+      }
+    }
+    renderMemories();
+  } catch (error) {
+    if (token !== state.memoriesRequest) return;
+    notice("memories-error", `记忆条目读取失败：${error.message}`, true);
+  } finally {
+    if (token === state.memoriesRequest) {
+      $("refresh-memories").disabled = false;
+      $("memories-more").disabled = false;
+    }
+  }
+}
+async function showMemoryDetail(itemId, trigger = document.activeElement) {
+  state.disposeDetailPreview?.();
+  state.disposeDetailPreview = null;
+  const token = ++state.detailToken;
+  state.detailReturnFocus = trigger;
+  $("detail-title").textContent = "记忆条目详情";
+  $("detail-body").replaceChildren(element("p", "dialog-message", "正在读取记忆条目…"));
+  if (!$("detail-dialog").open) $("detail-dialog").showModal();
+  const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
+  try {
+    const encoded = encodeURIComponent(itemId);
+    const [item, clauseData] = await Promise.all([
+      api(`/memories/${encoded}`),
+      api(`/memories/${encoded}/clauses`).catch(() => ({ clauses: [] }))
+    ]);
+    if (!isCurrent()) return;
+    $("detail-title").textContent = item.title || `记忆条目 #${item.item_index ?? item.id}`;
+    const target = $("detail-body");
+    target.replaceChildren();
+    const summary = element("dl", "detail-metadata");
+    const pairs = [
+      ["来源格式", sourceFormatLabels[item.source_format] || item.source_format || "JSON"],
+      ["所属原文件", item.parent_original_name || item.parent_file_id || "—"],
+      ["对话规模", `${item.turn_count ?? 0} 轮 · ${item.user_char_count ?? 0} 字`],
+      ["内容指纹", (item.content_sha256 || "").slice(0, 16) || "—"]
+    ];
+    for (const [label, value] of pairs) {
+      const row = element("div");
+      row.append(element("dt", "", label), element("dd", "", value));
+      summary.append(row);
+    }
+    const actions = element("div", "detail-actions");
+    if (item.parent_file_id) {
+      const openParent = element("button", "button button-secondary", "查看所属源文件");
+      openParent.type = "button";
+      openParent.addEventListener("click", () => showDetails(item.parent_file_id, openParent));
+      actions.append(openParent);
+    }
+    const clauses = clauseData.clauses || [...(clauseData.universal || []), ...(clauseData.type_specific || [])];
+    const terms = extractEvidenceTerms(clauses);
+    const messages = item.preview?.messages || item.messages || [];
+    const convSection = element("section", "inspector-section");
+    convSection.append(element("h3", "", `对话内容 (${messages.length} 条消息)`), buildConversationCards(messages, terms));
+    target.append(summary, actions, convSection, renderClauseSummaryList(clauses, {
+      onOpenReview: () => {
+        $("detail-dialog").close();
+        switchWorkspace("review");
+      }
+    }));
+  } catch (error) {
+    if (isCurrent()) $("detail-body").replaceChildren(element("p", "dialog-message", `读取失败：${error.message}`));
+  }
+}
+
+function updateReviewPendingBadge(count) {
+  const badgeNode = $("review-pending-badge");
+  const numeric = Number(count) || 0;
+  badgeNode.textContent = String(numeric);
+  badgeNode.classList.toggle("hidden", numeric <= 0);
+}
+async function refreshReviewBadge() {
+  if (!isWorkbenchEnabled()) return;
+  try {
+    const data = await api("/reviews/queue?limit=1&offset=0&status=pending");
+    updateReviewPendingBadge(data.summary?.pending ?? data.total ?? 0);
+  } catch {
+  }
+}
+function groupReviewTargets(items) {
+  const map = new Map();
+  for (const item of items || []) {
+    const key = `${item.target_type}:${item.target_id}`;
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        target_type: item.target_type,
+        target_id: item.target_id,
+        title: item.target_title || item.original_name || item.title || item.target_id,
+        detected_type: item.detected_type || item.source_format || "",
+        clauses: []
+      });
+    }
+    map.get(key).clauses.push(item);
+  }
+  return [...map.values()];
+}
+function renderReviewGroups() {
+  const groups = state.reviewGroups || [];
+  $("review-groups-panel").classList.toggle("hidden", !groups.length);
+  $("clear-review-group").classList.toggle("hidden", !state.reviewActiveGroup);
+  const host = $("review-groups-list");
+  host.replaceChildren();
+  for (const group of groups) {
+    const gKey = group.batch_group_key || group.key;
+    const selected = state.reviewActiveGroup?.batch_group_key === gKey;
+    const label = `${group.label || gKey} (${group.count ?? group.pending_count ?? 0})`;
+    const btn = element("button", "group-pill", label);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(selected));
+    btn.addEventListener("click", () => {
+      state.reviewActiveGroup = selected ? null : { ...group, batch_group_key: gKey };
+      return loadReviewQueue();
+    });
+    host.append(btn);
+  }
+  const active = state.reviewActiveGroup;
+  $("review-batch-bar").classList.toggle("hidden", !active);
+  if (active) {
+    $("review-batch-summary").textContent = `批量分组：${active.label || active.batch_group_key} · 当前命中 ${state.reviewItems.length} 条条款`;
+  }
+}
+function parseOverrideValue(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  try {
+    if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+      return JSON.parse(trimmed);
+    }
+  } catch {
+  }
+  return trimmed;
+}
+function inferAxisFromClauseKey(clauseKey) {
+  if (String(clauseKey).startsWith("topic")) return "topic";
+  if (String(clauseKey).startsWith("task")) return "task";
+  if (String(clauseKey).includes("subtype")) return "subtype";
+  return "topic";
+}
+function codeChoicesForAxis(axis) {
+  if (axis === "subtype") return subtypeOptions;
+  const source = axis === "task" ? state.taxonomy?.tasks : (state.taxonomy?.topics || state.limits?.topic_labels);
+  if (source && typeof source === "object") {
+    return Object.entries(source).map(([code, val]) => [code, typeof val === "string" ? `${val} (${code})` : `${val.label_zh || code} (${code})`]);
+  }
+  return [["STEM", "数理与自然科学 (STEM)"], ["SOFTWARE", "软件工程与代码 (SOFTWARE)"]];
+}
+async function submitClauseDecision(payload) {
+  notice("review-feedback", "正在提交人工裁决…");
+  try {
+    const res = await api("/reviews/decision", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const rerunCount = res?.rerun?.updated_targets ?? res?.rerun_result?.updated ?? res?.learn_rule_result?.rerun_updated;
+    const extra = payload.learn_rule ? ` 已沉淀规则补丁“${payload.learn_rule.term}”${rerunCount != null ? `并定向重跑 ${rerunCount} 项` : ""}。` : "";
+    notice("review-feedback", `裁决已保存（${payload.clause_key} → ${payload.decision}）。${extra}`);
+    await loadReviewQueue();
+    if (payload.learn_rule && state.overrides.length) loadRuleOverrides();
+  } catch (error) {
+    notice("review-feedback", `裁决提交失败：${error.message}`, true);
+  }
+}
+async function submitBatchReview() {
+  if (!state.reviewActiveGroup) return;
+  const decision = $("review-batch-decision").value;
+  const finalValue = decision === "overridden" ? parseOverrideValue($("review-batch-value").value) : null;
+  if (decision === "overridden" && finalValue == null) {
+    notice("review-feedback", "批量改判时请输入目标改判值。", true);
+    return;
+  }
+  const reviewerNote = $("review-batch-note").value.trim() || null;
+  const targets = state.reviewItems.map((item) => ({
+    target_type: item.target_type,
+    target_id: item.target_id,
+    clause_key: item.clause_key
+  }));
+  $("submit-batch-review").disabled = true;
+  notice("review-feedback", "正在执行批量裁决…");
+  try {
+    const res = await api("/reviews/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision,
+        final_value: finalValue,
+        reviewer_note: reviewerNote,
+        batch_group_key: state.reviewActiveGroup.batch_group_key,
+        clause_key: state.reviewActiveGroup.clause_key || state.reviewItems[0]?.clause_key || null,
+        targets
+      })
+    });
+    notice("review-feedback", `批量裁决完成：已处理 ${res.reviewed_count ?? res.count ?? targets.length} 条记录。`);
+    state.reviewActiveGroup = null;
+    await loadReviewQueue();
+  } catch (error) {
+    notice("review-feedback", `批量裁决失败：${error.message}`, true);
+  } finally {
+    $("submit-batch-review").disabled = false;
+  }
+}
+function buildReviewClauseCard(clause) {
+  const card = element("article", "clause-card");
+  const certainty = clause.certainty || "uncertain";
+  const header = element("div", "clause-header");
+  header.append(
+    element("strong", "mono", clause.clause_key),
+    element("span", `certainty-badge certainty-${certainty}`, certaintyLabels[certainty] || certainty)
+  );
+  const valLine = element("p", "clause-value", `机器候选：${formatClauseValue(clause.value)}`);
+  const metaLine = element("p", "clause-meta", [
+    clause.rule_id ? `规则：${clause.rule_id}` : "",
+    clause.rule_version ? `v${clause.rule_version}` : "",
+    clause.batch_group_key ? `分组：${clause.batch_group_key}` : ""
+  ].filter(Boolean).join(" · "));
+  card.append(header, valLine, metaLine);
+
+  if (clause.active_review) {
+    card.append(element("p", "clause-meta", `当前人工裁决：${clause.active_review.decision} · 生效值：${formatClauseValue(clause.effective_value)}${clause.active_review.reviewer_note ? ` · 备注：${clause.active_review.reviewer_note}` : ""}`));
+  }
+
+  const terms = extractEvidenceTerms([clause]);
+  if (terms.length) {
+    const evRow = element("div", "pill-row");
+    evRow.append(element("span", "workspace-status", "命中证据："));
+    for (const term of terms.slice(0, 8)) evRow.append(element("mark", "evidence-mark", term));
+    card.append(evRow);
+  }
+
+  const overrideForm = element("div", "clause-override-form");
+  const row1 = element("div", "clause-form-row");
+  const axis = inferAxisFromClauseKey(clause.clause_key);
+  const valueSelect = element("select");
+  valueSelect.setAttribute("aria-label", `选择 ${clause.clause_key} 改判值`);
+  const blankOpt = element("option", "", "选择推荐代码（或右侧手动输入）");
+  blankOpt.value = "";
+  valueSelect.append(blankOpt);
+  for (const [code, label] of codeChoicesForAxis(axis)) {
+    const opt = element("option", "", label);
+    opt.value = code;
+    valueSelect.append(opt);
+  }
+  const valueInput = element("input");
+  valueInput.type = "text";
+  valueInput.placeholder = "改判值（如 STEM / screenshot）";
+  valueInput.setAttribute("aria-label", `${clause.clause_key} 改判值`);
+  valueSelect.addEventListener("change", () => {
+    if (valueSelect.value) valueInput.value = valueSelect.value;
+  });
+  const noteInput = element("input");
+  noteInput.type = "text";
+  noteInput.placeholder = "审核备注（可选）";
+  noteInput.setAttribute("aria-label", `${clause.clause_key} 审核备注`);
+  row1.append(valueSelect, valueInput, noteInput);
+  overrideForm.append(row1);
+
+  const learnPanel = element("div", "clause-learn-panel");
+  const learnCheckLabel = element("label", "checkbox-inline");
+  const learnCheck = element("input");
+  learnCheck.type = "checkbox";
+  learnCheckLabel.append(learnCheck, element("span", "", "沉淀关键词到本地规则补丁并定向重跑同类不确定条目"));
+  const learnRow = element("div", "clause-form-row");
+  const learnAxis = element("select");
+  for (const [v, lbl] of [["topic", "主题"], ["task", "任务"], ["subtype", "图片子类型"]]) {
+    const opt = element("option", "", lbl);
+    opt.value = v;
+    learnAxis.append(opt);
+  }
+  learnAxis.value = axis;
+  const learnStrength = element("select");
+  for (const [v, lbl] of [["strong", "强命中"], ["support", "辅助命中"], ["exclude", "排除词"]]) {
+    const opt = element("option", "", lbl);
+    opt.value = v;
+    learnStrength.append(opt);
+  }
+  const learnTerm = element("input");
+  learnTerm.type = "text";
+  learnTerm.placeholder = "要沉淀的新关键词";
+  learnTerm.setAttribute("aria-label", "规则补丁关键词");
+  learnRow.append(learnAxis, learnStrength, learnTerm);
+  learnPanel.append(learnCheckLabel, learnRow);
+
+  const buildLearnRule = (chosenCode) => {
+    if (!learnCheck.checked) return null;
+    const term = learnTerm.value.trim();
+    const code = String(chosenCode || valueInput.value || valueSelect.value || "").trim();
+    if (!term || !code) return null;
+    return { axis: learnAxis.value, code, strength: learnStrength.value, term, rerun_uncertain: true };
+  };
+
+  const actions = element("div", "clause-actions");
+  const approveBtn = element("button", "button button-primary", "确认");
+  approveBtn.type = "button";
+  approveBtn.addEventListener("click", () => submitClauseDecision({
+    target_type: clause.target_type,
+    target_id: clause.target_id,
+    clause_key: clause.clause_key,
+    decision: "approved",
+    final_value: clause.value,
+    reviewer_note: noteInput.value.trim() || null,
+    batch_group_key: clause.batch_group_key || null,
+    learn_rule: buildLearnRule(typeof clause.value === "string" ? clause.value : clause.value?.code)
+  }));
+  const overrideBtn = element("button", "button button-secondary", "改判");
+  overrideBtn.type = "button";
+  overrideBtn.addEventListener("click", () => {
+    const parsed = parseOverrideValue(valueInput.value || valueSelect.value);
+    if (parsed == null) {
+      notice("review-feedback", "改判前请先选择或输入目标值。", true);
+      return;
+    }
+    return submitClauseDecision({
+      target_type: clause.target_type,
+      target_id: clause.target_id,
+      clause_key: clause.clause_key,
+      decision: "overridden",
+      final_value: parsed,
+      reviewer_note: noteInput.value.trim() || null,
+      batch_group_key: clause.batch_group_key || null,
+      learn_rule: buildLearnRule(parsed)
+    });
+  });
+  const unclassBtn = element("button", "text-button", "无法分类");
+  unclassBtn.type = "button";
+  unclassBtn.addEventListener("click", () => submitClauseDecision({
+    target_type: clause.target_type,
+    target_id: clause.target_id,
+    clause_key: clause.clause_key,
+    decision: "unclassifiable",
+    final_value: null,
+    reviewer_note: noteInput.value.trim() || null,
+    batch_group_key: clause.batch_group_key || null,
+    learn_rule: null
+  }));
+  actions.append(approveBtn, overrideBtn, unclassBtn);
+  card.append(overrideForm, learnPanel, actions);
+
+  if (Array.isArray(clause.review_history) && clause.review_history.length) {
+    const hist = element("details", "schema-details");
+    const ul = element("ul");
+    for (const h of clause.review_history) {
+      ul.append(element("li", "", `${h.reviewed_at || ""} · ${h.decision} → ${formatClauseValue(h.final_value)}${h.reviewer_note ? `（${h.reviewer_note}）` : ""}`));
+    }
+    hist.append(element("summary", "", `审计历史 (${clause.review_history.length})`), ul);
+    card.append(hist);
+  }
+  return card;
+}
+async function selectReviewTarget(index) {
+  const targets = state.reviewTargets || [];
+  if (!targets.length) return;
+  const clamped = Math.max(0, Math.min(index, targets.length - 1));
+  state.reviewSelectedIndex = clamped;
+  const target = targets[clamped];
+  $("review-target-position").textContent = `${clamped + 1} / ${targets.length}`;
+  $("review-prev-target").disabled = clamped <= 0;
+  $("review-next-target").disabled = clamped >= targets.length - 1;
+  for (let i = 0; i < $("review-targets-strip").children.length; i++) {
+    $("review-targets-strip").children[i].setAttribute("aria-selected", String(i === clamped));
+  }
+
+  state.disposeReviewPreview?.();
+  state.disposeReviewPreview = null;
+  const previewToken = ++state.reviewPreviewToken;
+  const isCurrent = () => previewToken === state.reviewPreviewToken && state.workspace === "review";
+
+  $("review-preview-heading").textContent = target.title;
+  $("review-preview-badges").replaceChildren(
+    element("span", "pill", target.target_type === "memory_item" ? "记忆子条目" : "源文件"),
+    ...(target.detected_type ? [element("span", "pill mono", String(target.detected_type).toUpperCase())] : [])
+  );
+  const previewActions = $("review-preview-actions");
+  previewActions.replaceChildren();
+  const openDetailBtn = element("button", "text-button", "打开详情抽屉");
+  openDetailBtn.type = "button";
+  openDetailBtn.addEventListener("click", () => {
+    if (target.target_type === "memory_item") showMemoryDetail(target.target_id, openDetailBtn);
+    else showDetails(target.target_id, openDetailBtn);
+  });
+  previewActions.append(openDetailBtn);
+
+  const clausesBody = $("review-clauses-body");
+  clausesBody.replaceChildren();
+  let displayClauses = target.clauses;
+  if ($("review-show-certain").checked) {
+    try {
+      const endpoint = target.target_type === "memory_item"
+        ? `/memories/${encodeURIComponent(target.target_id)}/clauses`
+        : `/files/${encodeURIComponent(target.target_id)}/clauses`;
+      const full = await api(endpoint);
+      if (!isCurrent()) return;
+      const allClauses = full.clauses || [...(full.universal || []), ...(full.type_specific || [])];
+      if (allClauses.length) {
+        displayClauses = allClauses.map((c) => ({ ...c, target_type: target.target_type, target_id: target.target_id }));
+      }
+    } catch {
+    }
+  }
+  for (const clause of displayClauses) clausesBody.append(buildReviewClauseCard(clause));
+
+  const terms = extractEvidenceTerms(displayClauses);
+  const previewBody = $("review-preview-body");
+  previewBody.replaceChildren(element("p", "workspace-status", "正在加载安全还原预览…"));
+  try {
+    if (target.target_type === "memory_item") {
+      const mem = await api(`/memories/${encodeURIComponent(target.target_id)}`);
+      if (!isCurrent()) return;
+      previewBody.replaceChildren(buildConversationCards(mem.preview?.messages || mem.messages || [], terms));
+    } else {
+      const rich = await api(`/files/${encodeURIComponent(target.target_id)}/rich-preview`);
+      if (!isCurrent()) return;
+      state.disposeReviewPreview = renderRichPreview(previewBody, rich, {
+        fileId: target.target_id,
+        fileName: target.title,
+        highlightTerms: terms,
+        isCurrent,
+        onOpenMemories: (fid, fname) => openMemoriesForFile(fid, fname)
+      });
+    }
+  } catch (error) {
+    if (isCurrent()) previewBody.replaceChildren(element("p", "workspace-status", `预览加载失败：${error.message}`));
+  }
+}
+function renderReviewTargets() {
+  const targets = state.reviewTargets || [];
+  $("review-empty").classList.toggle("hidden", targets.length > 0);
+  $("review-workbench").classList.toggle("hidden", targets.length === 0);
+  const strip = $("review-targets-strip");
+  strip.replaceChildren();
+  targets.forEach((target, idx) => {
+    const chip = element("button", "review-target-chip");
+    chip.type = "button";
+    chip.setAttribute("role", "option");
+    chip.setAttribute("aria-selected", String(idx === state.reviewSelectedIndex));
+    chip.append(element("span", "", target.title), element("span", "count-badge", String(target.clauses.length)));
+    chip.addEventListener("click", () => selectReviewTarget(idx));
+    strip.append(chip);
+  });
+  if (targets.length) {
+    selectReviewTarget(Math.min(state.reviewSelectedIndex, targets.length - 1));
+  } else {
+    state.disposeReviewPreview?.();
+    state.disposeReviewPreview = null;
+  }
+}
+async function loadReviewQueue() {
+  const token = ++state.reviewRequest;
+  $("refresh-review").disabled = true;
+  try {
+    const params = new URLSearchParams({ limit: "100", offset: "0" });
+    const status = $("review-status-filter").value || "pending";
+    const certainty = $("review-certainty-filter").value || "all";
+    const targetType = $("review-target-filter").value || "all";
+    const q = $("review-search").value.trim();
+    params.set("status", status);
+    if (certainty !== "all") params.set("certainty", certainty);
+    if (targetType !== "all") params.set("target_type", targetType);
+    if (q) params.set("q", q);
+    if (state.reviewActiveGroup?.batch_group_key) params.set("batch_group_key", state.reviewActiveGroup.batch_group_key);
+    const data = await api(`/reviews/queue?${params}`);
+    if (token !== state.reviewRequest) return;
+    state.reviewItems = Array.isArray(data.items) ? data.items : [];
+    state.reviewGroups = Array.isArray(data.groups) ? data.groups : [];
+    state.reviewSummary = data.summary || null;
+    state.reviewTotal = data.total ?? state.reviewItems.length;
+    state.reviewTargets = groupReviewTargets(state.reviewItems);
+    $("review-total-count").textContent = state.reviewTotal;
+    if (status === "pending" || data.summary?.pending != null) {
+      updateReviewPendingBadge(data.summary?.pending ?? state.reviewTotal);
+    }
+    renderReviewGroups();
+    renderReviewTargets();
+  } catch (error) {
+    if (token === state.reviewRequest) notice("review-feedback", `待审核队列加载失败：${error.message}`, true);
+  } finally {
+    if (token === state.reviewRequest) $("refresh-review").disabled = false;
+  }
+}
+
+function populateOverrideCodes() {
+  const axis = $("override-axis").value || "topic";
+  const select = $("override-code");
+  const current = select.value;
+  select.replaceChildren();
+  for (const [code, label] of codeChoicesForAxis(axis)) {
+    const opt = element("option", "", label);
+    opt.value = code;
+    select.append(opt);
+  }
+  if (current && Array.from(select.options || []).some((opt) => opt.value === current)) select.value = current;
+}
+function renderRuleOverrides() {
+  const list = $("overrides-list");
+  list.replaceChildren();
+  $("overrides-count").textContent = String(state.overrides.length);
+  if (!state.overrides.length) {
+    list.append(element("p", "workspace-status", "尚未添加本地规则补丁。"));
+    return;
+  }
+  for (const item of state.overrides) {
+    const row = element("div", `override-item${item.enabled === false || item.enabled === 0 ? " disabled" : ""}`);
+    const info = element("div", "pill-row");
+    info.append(
+      element("span", "pill mono", `${item.axis}:${item.code}`),
+      element("span", "pill", item.strength),
+      element("strong", "", item.term)
+    );
+    const enabled = item.enabled !== false && item.enabled !== 0;
+    const toggle = element("button", "text-button", enabled ? "停用" : "启用");
+    toggle.type = "button";
+    toggle.addEventListener("click", () => toggleRuleOverride(item.id, !enabled));
+    row.append(info, toggle);
+    list.append(row);
+  }
+}
+async function loadRuleOverrides() {
+  const token = ++state.overridesRequest;
+  populateOverrideCodes();
+  try {
+    const data = await api("/rules/overrides");
+    if (token !== state.overridesRequest) return;
+    state.overrides = Array.isArray(data.overrides) ? data.overrides : Array.isArray(data.items) ? data.items : [];
+    renderRuleOverrides();
+  } catch (error) {
+    if (token === state.overridesRequest) notice("override-feedback", `规则补丁读取失败：${error.message}`, true);
+  }
+}
+async function createRuleOverride() {
+  const term = $("override-term").value.trim();
+  if (!term) {
+    notice("override-feedback", "请输入要添加的关键词或短语。", true);
+    return;
+  }
+  $("create-override-button").disabled = true;
+  try {
+    const res = await api("/rules/overrides", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        axis: $("override-axis").value,
+        code: $("override-code").value,
+        strength: $("override-strength").value,
+        term,
+        rerun_uncertain: $("override-rerun").checked !== false
+      })
+    });
+    $("override-term").value = "";
+    const rerun = res?.rerun?.updated_targets ?? res?.rerun_updated;
+    notice("override-feedback", `已添加规则补丁“${term}”${rerun != null ? `，已定向重跑 ${rerun} 项不确定条目。` : "。"}`);
+    await loadRuleOverrides();
+    refreshReviewBadge();
+  } catch (error) {
+    notice("override-feedback", `添加补丁失败：${error.message}`, true);
+  } finally {
+    $("create-override-button").disabled = false;
+  }
+}
+async function toggleRuleOverride(overrideId, enabled) {
+  try {
+    await api(`/rules/overrides/${encodeURIComponent(overrideId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled })
+    });
+    notice("override-feedback", enabled ? "规则补丁已启用。" : "规则补丁已停用。");
+    await loadRuleOverrides();
+  } catch (error) {
+    notice("override-feedback", `更新补丁失败：${error.message}`, true);
+  }
+}
+
+async function triggerAuthenticatedDownload(path, fallbackName, feedbackId) {
+  notice(feedbackId, "正在准备定稿导出文件…");
+  try {
+    const response = await request(path, { timeout: 600000 });
+    const disposition = response.headers.get("Content-Disposition") || "";
+    const encodedName = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    const name = encodedName ? decodeURIComponent(encodedName) : disposition.match(/filename="([^"]+)"/i)?.[1] || fallbackName;
+    const url = URL.createObjectURL(await response.blob());
+    const temporary = element("a");
+    temporary.href = url;
+    temporary.download = safeFileName(name);
+    document.body?.append?.(temporary);
+    temporary.click?.();
+    temporary.remove?.();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notice(feedbackId, `已开始下载：${safeFileName(name)}`);
+    return safeFileName(name);
+  } catch (error) {
+    notice(feedbackId, `导出失败：${error.message}`, true);
+    throw error;
+  }
+}
+async function loadExportWorkspace() {
+  const token = ++state.exportRequest;
+  $("refresh-export").disabled = true;
+  try {
+    const [filesData, memData, reviewData, overrideData] = await Promise.all([
+      api("/files?limit=1&offset=0&include_workbench=true").catch(() => ({ total: state.total })),
+      api("/memories?limit=1&offset=0").catch(() => ({ total: 0 })),
+      api("/reviews/queue?limit=1&offset=0&status=pending").catch(() => ({ total: 0 })),
+      api("/rules/overrides").catch(() => ({ overrides: [] }))
+    ]);
+    if (token !== state.exportRequest) return;
+    const overrides = Array.isArray(overrideData.overrides) ? overrideData.overrides : Array.isArray(overrideData.items) ? overrideData.items : [];
+    const activeOverrides = overrides.filter((o) => o.enabled !== false && o.enabled !== 0).length;
+    const stats = [
+      ["源文件总数", filesData.total ?? 0],
+      ["拆解记忆条目", memData.total ?? 0],
+      ["待审核条款", reviewData.summary?.pending ?? reviewData.total ?? 0],
+      ["启用规则补丁", activeOverrides]
+    ];
+    const grid = $("export-summary-cards");
+    grid.replaceChildren();
+    for (const [label, value] of stats) {
+      const card = element("div", "data-surface export-stat-card");
+      card.append(element("span", "workspace-status", label), element("strong", "export-stat-value", String(value)));
+      grid.append(card);
+    }
+    updateReviewPendingBadge(reviewData.summary?.pending ?? reviewData.total ?? 0);
+  } finally {
+    if (token === state.exportRequest) $("refresh-export").disabled = false;
+  }
+}
+
 wireWorkspaceTabs();
 $("refresh-schemas").addEventListener("click", loadSchemaGroups);
 $("schema-group-search").addEventListener("input", renderSchemaGroups);
 $("schema-files-more").addEventListener("click", () => loadSchemaFiles(true));
-$("refresh-taxonomy").addEventListener("click", () => Promise.all([loadTaxonomy(), loadTaxonomyFiles()]));
+$("refresh-taxonomy").addEventListener("click", () => {
+  const tasks = [loadTaxonomy(), loadTaxonomyFiles()];
+  if (isWorkbenchEnabled()) tasks.push(loadRuleOverrides());
+  return Promise.all(tasks);
+});
 $("taxonomy-search").addEventListener("input", renderTaxonomy);
 $("taxonomy-axis").addEventListener("change", renderTaxonomy);
 $("taxonomy-file-select").addEventListener("change", (event) => inspectTaxonomyFile(event.target.value));
 $("taxonomy-files-more").addEventListener("click", () => loadTaxonomyFiles(true));
+$("refresh-memories").addEventListener("click", () => loadMemories(false));
+$("memories-more").addEventListener("click", () => loadMemories(true));
+$("memories-search").addEventListener("input", () => loadMemories(false));
+$("memories-format").addEventListener("change", () => loadMemories(false));
+$("memories-parent-filter").addEventListener("change", () => {
+  const val = $("memories-parent-filter").value;
+  state.memoriesParentId = val === "all" ? "" : val;
+  state.memoriesParentName = "";
+  loadMemories(false);
+});
+$("memories-review-filter").addEventListener("change", () => loadMemories(false));
+$("clear-memories-parent").addEventListener("click", () => {
+  state.memoriesParentId = "";
+  state.memoriesParentName = "";
+  $("memories-parent-filter").value = "all";
+  loadMemories(false);
+});
+$("refresh-review").addEventListener("click", loadReviewQueue);
+$("review-search").addEventListener("input", loadReviewQueue);
+$("review-status-filter").addEventListener("change", loadReviewQueue);
+$("review-certainty-filter").addEventListener("change", loadReviewQueue);
+$("review-target-filter").addEventListener("change", loadReviewQueue);
+$("clear-review-group").addEventListener("click", () => {
+  state.reviewActiveGroup = null;
+  loadReviewQueue();
+});
+$("submit-batch-review").addEventListener("click", submitBatchReview);
+$("review-prev-target").addEventListener("click", () => selectReviewTarget(state.reviewSelectedIndex - 1));
+$("review-next-target").addEventListener("click", () => selectReviewTarget(state.reviewSelectedIndex + 1));
+$("review-show-certain").addEventListener("change", () => selectReviewTarget(state.reviewSelectedIndex));
+$("refresh-overrides").addEventListener("click", loadRuleOverrides);
+$("override-axis").addEventListener("change", populateOverrideCodes);
+$("create-override-button").addEventListener("click", createRuleOverride);
+$("refresh-export").addEventListener("click", loadExportWorkspace);
+$("download-manifest-jsonl").addEventListener("click", () => {
+  const inc = $("export-include-memories").checked !== false;
+  return triggerAuthenticatedDownload(`/exports/manifest?format=jsonl&include_memories=${inc}`, "dat-lab-manifest.jsonl", "export-feedback");
+});
+$("download-manifest-json").addEventListener("click", () => {
+  const inc = $("export-include-memories").checked !== false;
+  return triggerAuthenticatedDownload(`/exports/manifest?format=json&include_memories=${inc}`, "dat-lab-manifest.json", "export-feedback");
+});
+$("download-restored-package").addEventListener("click", () => {
+  const inc = $("export-include-memories").checked !== false;
+  return triggerAuthenticatedDownload(`/exports/package?include_memories=${inc}`, "dat-lab-restored-package.zip", "export-feedback");
+});
 $("directory-input").addEventListener("change", async (event) => {
   const files = Array.from(event.target.files);
   event.target.value = "";
@@ -1267,7 +2627,10 @@ window.addEventListener("beforeunload", (event) => {
     event.returnValue = "";
   }
 });
-window.addEventListener("pagehide", () => state.disposeDetailPreview?.());
+window.addEventListener("pagehide", () => {
+  state.disposeDetailPreview?.();
+  state.disposeReviewPreview?.();
+});
 async function applyApiToken() {
   if (state.busy || $("apply-api-token").disabled) return;
   const token = $("api-token").value.trim();
@@ -1283,6 +2646,7 @@ async function applyApiToken() {
     renderQueue();
     uploadMessage("访问令牌已验证。可以查看或上传文件。");
     await Promise.all([loadRecords(), switchWorkspace(state.workspace)]);
+    if (isWorkbenchEnabled()) refreshReviewBadge();
   } catch (error) {
     uploadMessage(error.message, true);
   } finally {
@@ -1295,6 +2659,7 @@ function loadConfiguration() {
     $("upload-limits").textContent = "正在读取上传限制…";
     try {
       state.limits = await api("/config");
+      applyWorkbenchCapabilities();
       $("topic-filter").classList.toggle("hidden", !state.limits.topic_classification);
       if (state.limits.topic_classification) {
         $("taxonomy-heading").textContent = "主题分类与规则";
@@ -1306,6 +2671,7 @@ function loadConfiguration() {
           $("topic-filter").append(option);
         }
       }
+      populateOverrideCodes();
       $("upload-limits").textContent = `单文件 ${state.limits.max_file_bytes ? formatBytes(state.limits.max_file_bytes) : "不限大小"}${state.limits.resumable_uploads ? " · 支持断点续传" : ""}`;
       for (const id of ["authentication", "open-authentication"]) $(id).classList.toggle("hidden", !state.limits.authentication_required);
       renderQueue();
@@ -1330,6 +2696,6 @@ async function initialize() {
     $("taxonomy-status").textContent = "验证访问令牌后可查看分类规则。";
     return;
   }
-  await Promise.all([switchWorkspace(mode), loadRecords()]);
+  await Promise.all([switchWorkspace(mode), loadRecords(), isWorkbenchEnabled() ? refreshReviewBadge() : Promise.resolve()]);
 }
 initialize();

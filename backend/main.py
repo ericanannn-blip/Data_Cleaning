@@ -5,6 +5,7 @@ import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlencode
 
 from anyio import CancelScope
@@ -12,10 +13,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
 
+from .clauses import CLAUSE_SCHEMA_VERSION, TASK_LABELS, format_clause_bundle
 from .config import ROOT, Settings
+from .exporter import build_manifest_json, build_manifest_jsonl, build_restored_package_zip
+from .extractors import ensure_reversed_file, extract_workbench_bundle
 from .inspection import decode_sample, reader
 from .jobs import Worker
 from .storage import TOPIC_STATUS_FILTERS, Storage, UploadWriter
@@ -24,13 +29,128 @@ from .uploads import StreamingUpload
 
 STATIC = Path(__file__).resolve().parent / "static"
 TAXONOMY = ROOT / "site" / "taxonomy.json"
-PROTECTED_PATHS = ("/files", "/batches", "/schemas", "/taxonomy")
+PROTECTED_PATHS = ("/files", "/batches", "/schemas", "/taxonomy", "/memories", "/reviews", "/rules", "/exports")
 EXTENSION_ALIASES = {"jpeg": "jpg", "gzip": "gz", "bzip2": "bz2", "text": "txt"}
 AMBIGUOUS_TYPES = {"unknown", "empty", "mp4", "iso_media", "ole"}
 PREVIEW_MEDIA_BYTES = 20 * 1024 * 1024
 PREVIEW_TEXT_BYTES = 64 * 1024
-PREVIEW_MEDIA = {"png": "image", "jpeg": "image", "gif": "image", "webp": "image", "bmp": "image", "pdf": "pdf"}
+PREVIEW_MEDIA = {
+    "png": "image",
+    "jpeg": "image",
+    "jpg": "image",
+    "gif": "image",
+    "webp": "image",
+    "bmp": "image",
+    "pdf": "pdf",
+    "mp3": "audio",
+    "wav": "audio",
+    "ogg": "audio",
+    "flac": "audio",
+    "mp4": "video",
+    "webm": "video",
+    "matroska": "video",
+    "avi": "video",
+    "flv": "video",
+}
+PREVIEW_MIME_FALLBACK = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "bmp": "image/bmp",
+    "pdf": "application/pdf",
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+    "matroska": "video/x-matroska",
+    "avi": "video/x-msvideo",
+    "flv": "video/x-flv",
+}
 PREVIEW_ENCODINGS = {"utf-8": "utf-8", "utf-8-sig": "utf-8"}
+
+
+class LearnRulePayload(BaseModel):
+    axis: str
+    code: str
+    strength: str = "strong"
+    term: str
+    rerun_uncertain: bool = True
+
+
+class ReviewDecisionRequest(BaseModel):
+    target_type: str
+    target_id: str
+    clause_key: str
+    decision: str
+    final_value: Any = None
+    reviewer_note: str | None = None
+    batch_group_key: str | None = None
+    learn_rule: LearnRulePayload | None = None
+
+
+class BatchReviewRequest(BaseModel):
+    decision: str
+    final_value: Any = None
+    reviewer_note: str | None = None
+    batch_group_key: str | None = None
+    clause_key: str | None = None
+    targets: list[dict[str, Any]] | None = None
+    learn_rule: LearnRulePayload | None = None
+
+
+class RuleOverrideCreateRequest(BaseModel):
+    axis: str
+    code: str
+    strength: str = "strong"
+    term: str
+    enabled: bool = True
+    created_from_review_id: str | None = None
+    rerun_uncertain: bool = True
+
+
+class RuleOverridePatchRequest(BaseModel):
+    enabled: bool
+    rerun_uncertain: bool = True
+
+
+def _collect_evidence_terms(analysis: dict | None, clauses: list[dict] | None) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any):
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                terms.append(cleaned)
+
+    if isinstance(analysis, dict):
+        cls = analysis.get("classification")
+        if isinstance(cls, dict):
+            for ev in cls.get("label_evidence") or ():
+                if isinstance(ev, dict):
+                    _add(ev.get("term"))
+
+    for clause in clauses or ():
+        if not isinstance(clause, dict):
+            continue
+        ev = clause.get("evidence")
+        if not isinstance(ev, dict):
+            continue
+        for key in ("matched_terms", "terms"):
+            for item in ev.get(key) or ():
+                _add(item)
+        for key in ("label_evidence", "matched_overrides", "hits", "matches"):
+            for item in ev.get(key) or ():
+                if isinstance(item, dict):
+                    _add(item.get("term"))
+                else:
+                    _add(item)
+    return terms
 
 
 def protected_path(path: str) -> bool:
@@ -113,7 +233,12 @@ class SecurityHeadersMiddleware:
                     (b"cache-control", b"no-store"),
                 ])
                 if scope.get("path") == "/":
-                    headers.append((b"content-security-policy", b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-src blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"))
+                    headers.append((
+                        b"content-security-policy",
+                        b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
+                        b"media-src 'self' blob:; frame-src blob:; connect-src 'self'; frame-ancestors 'none'; "
+                        b"base-uri 'none'; form-action 'self'",
+                    ))
                 message["headers"] = headers
             await send(message)
         await self.app(scope, receive, secured_send)
@@ -172,10 +297,22 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/config")
     def public_config():
-        return {"max_file_bytes": settings.max_file_bytes, "max_request_bytes": settings.max_request_bytes,
-                "max_files": None, "authentication_required": bool(settings.api_token),
-                "server_file_filters": True, "reprocess": settings.worker_enabled,
-                "topic_classification": True, "topic_labels": LABELS, "original_preview": True}
+        return {
+            "max_file_bytes": settings.max_file_bytes,
+            "max_request_bytes": settings.max_request_bytes,
+            "max_files": None,
+            "authentication_required": bool(settings.api_token),
+            "server_file_filters": True,
+            "reprocess": settings.worker_enabled,
+            "topic_classification": True,
+            "topic_labels": LABELS,
+            "task_labels": TASK_LABELS,
+            "original_preview": True,
+            "memory_workbench": True,
+            "review_queue": True,
+            "dual_export": True,
+            "clause_schema_version": CLAUSE_SCHEMA_VERSION,
+        }
 
     @app.get("/taxonomy")
     def taxonomy():
@@ -211,22 +348,36 @@ def create_app(settings: Settings | None = None):
         return storage.batch_results(batch_id, limit, after)
 
     @app.get("/files")
-    def list_files(limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0),
-                   q: str | None = Query(None, max_length=255), type: str | None = Query(None, max_length=32),
-                   schema: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"), topic: str | None = Query(None, max_length=40)):
+    def list_files(
+        limit: int = Query(100, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+        q: str | None = Query(None, max_length=255),
+        type: str | None = Query(None, max_length=32),
+        schema: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
+        topic: str | None = Query(None, max_length=40),
+        include_workbench: bool = False,
+    ):
         if topic is not None and topic not in LABELS and topic not in TOPIC_STATUS_FILTERS:
             raise HTTPException(400, "Invalid topic filter.")
-        return storage.list_files(limit, offset, query=q, detected_type=type,
-                                  fingerprint=schema, policy_key=worker.policy_key, topic=topic)
+        return storage.list_files(
+            limit,
+            offset,
+            query=q,
+            detected_type=type,
+            fingerprint=schema,
+            policy_key=worker.policy_key,
+            topic=topic,
+            include_workbench=include_workbench,
+        )
 
     @app.get("/files/{file_id}")
-    def file_detail(file_id: str):
-        record = storage.get_file(file_id)
+    def file_detail(file_id: str, include_workbench: bool = False):
+        record = storage.get_file(file_id, include_workbench=include_workbench)
         if record is None:
             raise HTTPException(404, "File record not found.")
         return record
 
-    def require_file(file_id):
+    def require_file(file_id: str):
         record = storage.get_file(file_id)
         if record is None:
             raise HTTPException(404, "File record not found.")
@@ -256,30 +407,45 @@ def create_app(settings: Settings | None = None):
         worker.reprocess(file_id)
         return {"file_id": file_id, "state": "pending", "job": {"state": "pending"}, "analysis": None}
 
-    @app.get("/files/{file_id}/preview", response_class=Response)
-    def preview(file_id: str):
-        record = require_file(file_id)
-        path = storage.raw_path(record["id"])
+    def _serve_path_preview(
+        target_path: Path,
+        filename: str,
+        *,
+        is_reversed: bool,
+        hinted_type: str | None = None,
+        hinted_mime: str | None = None,
+        reverse_steps: list[str] | None = None,
+    ) -> Response:
         try:
-            with path.open("rb") as source:
-                original = os.fstat(source.fileno())
+            with target_path.open("rb") as source:
+                stat_result = os.fstat(source.fileno())
                 sample = source.read(PREVIEW_TEXT_BYTES)
         except (FileNotFoundError, IsADirectoryError):
             raise HTTPException(410, "Original bytes are missing; restore from backup.") from None
 
-        headers = attachment_headers(record["original_name"])
+        headers = attachment_headers(filename)
+        headers["X-Preview-Reversed"] = "1" if is_reversed else "0"
+        if reverse_steps:
+            headers["X-Preview-Reverse-Steps"] = ",".join(str(s) for s in reverse_steps)
+
         signature = reader.detect_format(sample)
-        if signature:
-            detected, mime, _ = signature
+        detected = signature[0] if signature else (hinted_type or "").lower()
+        mime = signature[1] if signature else (hinted_mime or PREVIEW_MIME_FALLBACK.get(detected))
+
+        if signature or (hinted_type and detected in PREVIEW_MEDIA):
             kind = PREVIEW_MEDIA.get(detected)
             if not kind:
                 raise HTTPException(415, "Original format is not available for preview.")
-            if original.st_size > PREVIEW_MEDIA_BYTES:
+            if stat_result.st_size > PREVIEW_MEDIA_BYTES:
                 raise HTTPException(413, "Image and PDF previews are limited to 20 MiB.")
-            headers.update({"X-Preview-Kind": kind, "X-Preview-Mime": mime, "X-Preview-Truncated": "0"})
-            return FileResponse(path, media_type="application/octet-stream", headers=headers, stat_result=original)
+            headers.update({
+                "X-Preview-Kind": kind,
+                "X-Preview-Mime": mime or PREVIEW_MIME_FALLBACK.get(detected, "application/octet-stream"),
+                "X-Preview-Truncated": "0",
+            })
+            return FileResponse(target_path, media_type="application/octet-stream", headers=headers, stat_result=stat_result)
 
-        truncated = original.st_size > len(sample)
+        truncated = stat_result.st_size > len(sample)
         decoded = decode_sample(sample, complete=not truncated)
         encoding = decoded[1] if decoded and "\0" not in decoded[0] else None
         if encoding == "utf-16":
@@ -288,9 +454,332 @@ def create_app(settings: Settings | None = None):
             encoding = PREVIEW_ENCODINGS.get(encoding)
         if not encoding:
             raise HTTPException(415, "Original format is not available for preview.")
-        headers.update({"X-Preview-Kind": "text", "X-Preview-Mime": "text/plain", "X-Preview-Encoding": encoding,
-                        "X-Preview-Truncated": "1" if truncated else "0"})
+        headers.update({
+            "X-Preview-Kind": "text",
+            "X-Preview-Mime": "text/plain",
+            "X-Preview-Encoding": encoding,
+            "X-Preview-Truncated": "1" if truncated else "0",
+        })
         return Response(sample, media_type="application/octet-stream", headers=headers)
+
+    @app.get("/files/{file_id}/preview", response_class=Response)
+    def preview(file_id: str, reversed: bool = False):
+        record = require_file(file_id)
+        path = storage.raw_path(record["id"])
+        if not path.is_file():
+            raise HTTPException(410, "Original bytes are missing; restore from backup.")
+
+        if reversed:
+            rev = ensure_reversed_file(path, storage.settings.reverse_cache_dir, sha256=record["sha256"])
+            effective_path = Path(rev["effective_path"])
+            return _serve_path_preview(
+                effective_path,
+                record["original_name"],
+                is_reversed=bool(rev.get("applied")),
+                hinted_type=rev.get("detected_type"),
+                hinted_mime=rev.get("mime_type"),
+                reverse_steps=rev.get("steps") or [],
+            )
+
+        try:
+            return _serve_path_preview(path, record["original_name"], is_reversed=False)
+        except HTTPException as exc:
+            if exc.status_code != 415:
+                raise
+            # Only attempt safe reverse fallback when original bytes are not a known non-previewable signature (e.g. zip)
+            with path.open("rb") as source:
+                sample = source.read(PREVIEW_TEXT_BYTES)
+            if reader.detect_format(sample) is not None:
+                raise
+            rev = ensure_reversed_file(path, storage.settings.reverse_cache_dir, sha256=record["sha256"])
+            if not rev.get("applied") or (rev.get("detected_type") or "").lower() not in PREVIEW_MEDIA:
+                raise
+            return _serve_path_preview(
+                Path(rev["effective_path"]),
+                record["original_name"],
+                is_reversed=True,
+                hinted_type=rev.get("detected_type"),
+                hinted_mime=rev.get("mime_type"),
+                reverse_steps=rev.get("steps") or [],
+            )
+
+    @app.get("/files/{file_id}/rich-preview")
+    def file_rich_preview(file_id: str):
+        record = require_file(file_id)
+        detail = worker.analysis(file_id)
+        analysis = detail.get("analysis") if isinstance(detail, dict) else None
+        workbench = analysis.get("workbench") if isinstance(analysis, dict) and isinstance(analysis.get("workbench"), dict) else None
+
+        if workbench is None:
+            raw_path = storage.raw_path(record["id"])
+            if not raw_path.is_file():
+                raise HTTPException(410, "Original bytes are missing; restore from backup.")
+            bundle = extract_workbench_bundle(
+                raw_path,
+                worker.options,
+                reverse_cache_dir=storage.settings.reverse_cache_dir,
+                sha256=record["sha256"],
+            )
+            workbench = bundle.to_dict()
+
+        clauses = storage.get_target_clauses("file", file_id)
+        evidence_terms = _collect_evidence_terms(analysis, clauses)
+        reverse_info = dict(workbench.get("reverse") or {})
+        structured_preview = dict(workbench.get("structured_preview") or {})
+        detected_type = str(workbench.get("detected_type") or record.get("detected_type") or "unknown").lower()
+        category = str(workbench.get("category") or "binary").lower()
+        preview_kind = str(structured_preview.get("kind") or ("text" if category == "text" else "hex"))
+
+        media_preview_url = None
+        if detected_type in PREVIEW_MEDIA or category in {"image", "pdf", "media"}:
+            media_preview_url = (
+                f"/files/{file_id}/preview?reversed=1"
+                if reverse_info.get("applied")
+                else f"/files/{file_id}/preview"
+            )
+
+        mem_listing = storage.list_memory_items(limit=1, offset=0, parent_file_id=file_id)
+        return {
+            "file_id": file_id,
+            "original_name": record["original_name"],
+            "detected_type": detected_type,
+            "category": category,
+            "sub_type": workbench.get("sub_type"),
+            "preview_kind": preview_kind,
+            "structured_preview": structured_preview,
+            "reverse": reverse_info,
+            "metadata": workbench.get("metadata") or {},
+            "extracted_text": workbench.get("extracted_text") or "",
+            "quality_flags": workbench.get("quality_flags") or [],
+            "evidence": workbench.get("evidence") or {},
+            "evidence_terms": evidence_terms,
+            "media_preview_url": media_preview_url,
+            "memory_item_count": mem_listing["total"],
+        }
+
+    @app.get("/files/{file_id}/clauses")
+    def file_clauses(file_id: str):
+        require_file(file_id)
+        clauses = storage.get_target_clauses("file", file_id)
+        return format_clause_bundle("file", file_id, clauses)
+
+    @app.get("/files/{file_id}/memories")
+    def file_memories(
+        file_id: str,
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        q: str | None = Query(None, max_length=255),
+        source_format: str | None = Query(None, max_length=64),
+        certainty: str | None = Query(None, max_length=32),
+        review_state: str | None = Query(None, max_length=32),
+    ):
+        require_file(file_id)
+        return storage.list_memory_items(
+            limit=limit,
+            offset=offset,
+            parent_file_id=file_id,
+            query=q,
+            source_format=source_format,
+            certainty=certainty,
+            review_state=review_state,
+        )
+
+    @app.get("/memories")
+    def list_memories(
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        parent_file_id: str | None = Query(None, max_length=64),
+        q: str | None = Query(None, max_length=255),
+        source_format: str | None = Query(None, max_length=64),
+        certainty: str | None = Query(None, max_length=32),
+        review_state: str | None = Query(None, max_length=32),
+    ):
+        return storage.list_memory_items(
+            limit=limit,
+            offset=offset,
+            parent_file_id=parent_file_id,
+            query=q,
+            source_format=source_format,
+            certainty=certainty,
+            review_state=review_state,
+        )
+
+    @app.get("/memories/{item_id}")
+    def memory_detail(item_id: str):
+        item = storage.get_memory_item(item_id)
+        if item is None:
+            raise HTTPException(404, "Memory item not found.")
+        clauses = storage.get_target_clauses("memory_item", item_id)
+        return {**item, "evidence_terms": _collect_evidence_terms(None, clauses)}
+
+    @app.get("/memories/{item_id}/clauses")
+    def memory_clauses(item_id: str):
+        item = storage.get_memory_item(item_id)
+        if item is None:
+            raise HTTPException(404, "Memory item not found.")
+        clauses = storage.get_target_clauses("memory_item", item_id)
+        return format_clause_bundle("memory_item", item_id, clauses)
+
+    @app.get("/reviews/queue")
+    def review_queue(
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        target_type: str | None = Query(None, max_length=32),
+        clause_key: str | None = Query(None, max_length=64),
+        certainty: str | None = Query(None, max_length=32),
+        status: str = Query("pending", max_length=32),
+        batch_group_key: str | None = Query(None, max_length=255),
+        q: str | None = Query(None, max_length=255),
+    ):
+        try:
+            return storage.list_review_queue(
+                limit=limit,
+                offset=offset,
+                target_type=target_type,
+                clause_key=clause_key,
+                certainty=certainty,
+                status=status,
+                batch_group_key=batch_group_key,
+                query=q,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @app.post("/reviews/decision")
+    def submit_review_decision(body: ReviewDecisionRequest):
+        if body.target_type == "file":
+            require_file(body.target_id)
+        elif body.target_type == "memory_item":
+            if storage.get_memory_item(body.target_id) is None:
+                raise HTTPException(404, "Memory item not found.")
+        else:
+            raise HTTPException(400, f"Invalid target_type: {body.target_type}")
+
+        try:
+            review = storage.submit_clause_review(
+                target_type=body.target_type,
+                target_id=body.target_id,
+                clause_key=body.clause_key,
+                decision=body.decision,
+                final_value=body.final_value,
+                reviewer_note=body.reviewer_note,
+                batch_group_key=body.batch_group_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        override = None
+        rerun = None
+        if body.learn_rule is not None:
+            try:
+                override = storage.create_rule_override(
+                    axis=body.learn_rule.axis,
+                    code=body.learn_rule.code,
+                    strength=body.learn_rule.strength,
+                    term=body.learn_rule.term,
+                    created_from_review_id=review["id"],
+                    enabled=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if body.learn_rule.rerun_uncertain:
+                rerun = worker.rerun_clauses(only_uncertain=True, override=override)
+
+        clauses = storage.get_target_clauses(body.target_type, body.target_id)
+        bundle = format_clause_bundle(body.target_type, body.target_id, clauses)
+        return {
+            "review": review,
+            "rule_override": override,
+            "rerun": rerun,
+            "clause_bundle": bundle,
+        }
+
+    @app.post("/reviews/batch")
+    def submit_review_batch(body: BatchReviewRequest):
+        try:
+            result = storage.submit_batch_review(
+                decision=body.decision,
+                final_value=body.final_value,
+                reviewer_note=body.reviewer_note,
+                batch_group_key=body.batch_group_key,
+                clause_key=body.clause_key,
+                targets=body.targets,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        override = None
+        rerun = None
+        if body.learn_rule is not None:
+            first_review_id = result["reviews"][0]["id"] if result.get("reviews") else None
+            try:
+                override = storage.create_rule_override(
+                    axis=body.learn_rule.axis,
+                    code=body.learn_rule.code,
+                    strength=body.learn_rule.strength,
+                    term=body.learn_rule.term,
+                    created_from_review_id=first_review_id,
+                    enabled=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if body.learn_rule.rerun_uncertain:
+                rerun = worker.rerun_clauses(only_uncertain=True, override=override)
+
+        return {**result, "rule_override": override, "rerun": rerun}
+
+    @app.get("/rules/overrides")
+    def get_rule_overrides(axis: str | None = Query(None, max_length=32), enabled_only: bool = False):
+        return {"overrides": storage.list_rule_overrides(axis=axis, enabled_only=enabled_only)}
+
+    @app.post("/rules/overrides")
+    def post_rule_override(body: RuleOverrideCreateRequest):
+        try:
+            override = storage.create_rule_override(
+                axis=body.axis,
+                code=body.code,
+                strength=body.strength,
+                term=body.term,
+                created_from_review_id=body.created_from_review_id,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        rerun = worker.rerun_clauses(only_uncertain=True, override=override) if body.rerun_uncertain else None
+        return {"override": override, "rerun": rerun}
+
+    @app.patch("/rules/overrides/{override_id}")
+    def patch_rule_override(override_id: str, body: RuleOverridePatchRequest):
+        updated = storage.set_rule_override_enabled(override_id, body.enabled)
+        if updated is None:
+            raise HTTPException(404, "Rule override not found.")
+        rerun = worker.rerun_clauses(only_uncertain=True, override=updated) if body.rerun_uncertain else None
+        return {"override": updated, "rerun": rerun}
+
+    @app.get("/exports/manifest")
+    def export_manifest(format: str = Query("jsonl"), include_memories: bool = True):
+        fmt = format.lower().strip()
+        if fmt == "jsonl":
+            content = build_manifest_jsonl(storage, policy_key=worker.policy_key, include_memories=include_memories)
+            return Response(
+                content.encode("utf-8"),
+                media_type="application/x-ndjson; charset=utf-8",
+                headers=attachment_headers("datlab-manifest.jsonl"),
+            )
+        if fmt == "json":
+            payload = build_manifest_json(storage, policy_key=worker.policy_key, include_memories=include_memories)
+            return JSONResponse(payload, headers=attachment_headers("datlab-manifest.json"))
+        raise HTTPException(400, "Invalid export format. Use 'jsonl' or 'json'.")
+
+    @app.get("/exports/package")
+    def export_package(include_memories: bool = True):
+        zip_bytes = build_restored_package_zip(storage, policy_key=worker.policy_key, include_memories=include_memories)
+        return Response(
+            zip_bytes,
+            media_type="application/zip",
+            headers=attachment_headers("datlab-restored-package.zip"),
+        )
 
     @app.get("/files/{file_id}/download")
     def download(file_id: str, name: str | None = None):

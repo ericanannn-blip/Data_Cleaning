@@ -24,11 +24,12 @@ import zipfile
 from datetime import date, datetime
 from pathlib import Path
 
+from .extractors import extract_workbench_bundle
 from .inspection import decode_sample, reader
 from .schemas import infer_schemas
 from .topic_classification import classify_records
 
-READER_VERSION = "3.1"
+READER_VERSION = "4.0"
 JSON_RECORD_KEYS = ("records", "rows", "data", "events", "items")
 
 
@@ -370,6 +371,37 @@ def office_records(path, fmt, options, warnings):
 
 
 def extract(path: Path, options: dict, depth=0) -> dict:
+    analysis = _extract_core(path, options, depth=depth)
+    if depth == 0 and isinstance(analysis, dict) and "workbench" not in analysis:
+        try:
+            bundle = extract_workbench_bundle(path, options)
+            analysis["workbench"] = bundle.to_dict()
+        except Exception as exc:
+            analysis["workbench"] = {
+                "detected_type": analysis.get("format", "unknown"),
+                "category": "binary",
+                "sub_type": None,
+                "reverse": {
+                    "applied": False,
+                    "status": "original",
+                    "steps": [],
+                    "cache_path": None,
+                    "mime_type": "application/octet-stream",
+                    "extension": "bin",
+                },
+                "metadata": {},
+                "extracted_text": "",
+                "structured_preview": {},
+                "quality_flags": [f"workbench_error:{type(exc).__name__}"],
+                "evidence": {"error": f"{type(exc).__name__}: {exc}"},
+                "memory_items": [],
+                "memory_items_truncated": False,
+                "memory_items_total": 0,
+            }
+    return analysis
+
+
+def _extract_core(path: Path, options: dict, depth=0) -> dict:
     warnings, records, metadata = [], [], {}
     size = path.stat().st_size
     with path.open("rb") as stream:
