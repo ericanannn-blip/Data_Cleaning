@@ -692,7 +692,7 @@ class ZeroModelAndSchemaAuditTests(WorkbenchTestBase):
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
             }
             self.assertEqual(journal.lower(), "wal")
-            self.assertEqual(user_ver, 3)
+            self.assertEqual(user_ver, 4)
             for expected_table in (
                 "files",
                 "batches",
@@ -703,6 +703,7 @@ class ZeroModelAndSchemaAuditTests(WorkbenchTestBase):
                 "item_clauses",
                 "clause_reviews",
                 "rule_overrides",
+                "induced_schemas",
             ):
                 self.assertIn(expected_table, tables)
 
@@ -1274,6 +1275,9 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
 
         # Fixtures triggering all 4 certainty states + image, document, spreadsheet, binary, conversation targets
         certain_text = "请将以下以太坊区块链智能合约与比特币链上交易说明翻译成英文 Translate this paragraph into English.".encode("utf-8")
+        second_cluster_text = (
+            "准备大学申请留学申请大学招生申请文书 college application admissions essay personal statement."
+        ).encode("utf-8")
         conflicting_text = (
             "区块链以太坊智能合约比特币链上交易；同时准备大学申请留学申请大学招生申请文书 college application admissions essay。"
         ).encode("utf-8")
@@ -1286,6 +1290,7 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
         uploaded = self.upload_files(
             [
                 ("certain.dat", certain_text),
+                ("cluster2.dat", second_cluster_text),
                 ("conflicting.dat", conflicting_text),
                 ("uncertain.dat", uncertain_text),
                 ("opaque.dat", opaque_bin),
@@ -1295,6 +1300,8 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
             ]
         )
         self.drain_worker()
+        induce_resp = self.client.post("/schemas/classification/induce")
+        self.assertEqual(induce_resp.status_code, 200, induce_resp.text)
 
         observed_certainties: set[str] = set()
         for rec in uploaded:
@@ -1302,6 +1309,9 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
             self.assertEqual(resp.status_code, 200, resp.text)
             bundle = resp.json()
             validator.validate(bundle)
+            self.assertIn("classification_summary", bundle)
+            self.assertIn("topic", bundle["classification_summary"])
+            self.assertIn("task", bundle["classification_summary"])
 
             keys = {c["clause_key"] for c in bundle["clauses"]}
             self.assertTrue(self.UNIVERSAL_KEYS.issubset(keys), f'Missing universal keys in {rec["original_name"]}: {self.UNIVERSAL_KEYS - keys}')
@@ -1314,13 +1324,13 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
                 self.assertIn("value", clause)
 
         # Check type-specific keys on image, spreadsheet, and memory_item
-        img_keys = {c["clause_key"] for c in self.client.get(f'/files/{uploaded[4]["id"]}/clauses').json()["clauses"]}
+        img_keys = {c["clause_key"] for c in self.client.get(f'/files/{uploaded[5]["id"]}/clauses').json()["clauses"]}
         self.assertTrue({"image.subtype", "image.ocr_quality", "image.qr_detected", "image.phash_cluster"}.issubset(img_keys))
 
-        xlsx_keys = {c["clause_key"] for c in self.client.get(f'/files/{uploaded[5]["id"]}/clauses').json()["clauses"]}
+        xlsx_keys = {c["clause_key"] for c in self.client.get(f'/files/{uploaded[6]["id"]}/clauses').json()["clauses"]}
         self.assertTrue({"document.structure", "table.quality"}.issubset(xlsx_keys))
 
-        memories = self.client.get(f'/files/{uploaded[6]["id"]}/memories').json()["items"]
+        memories = self.client.get(f'/files/{uploaded[7]["id"]}/memories').json()["items"]
         self.assertGreaterEqual(len(memories), 1)
         mem_bundle = self.client.get(f'/memories/{memories[0]["id"]}/clauses').json()
         validator.validate(mem_bundle)
@@ -1330,6 +1340,86 @@ class Phase4ClauseSchemaTests(WorkbenchTestBase):
 
         # Confirm all 4 certainty states were observed across our deterministic fixtures
         self.assertEqual(observed_certainties, {"certain", "uncertain", "conflicting", "unsupported"})
+
+    def test_three_pass_schema_induction_replaces_predefined_schema_and_exposes_detail_summary(self) -> None:
+        docs = [
+            ("bio_1.dat", "请总结这段单细胞测序与基因表达谱分析报告，提炼关键实验结论。".encode("utf-8")),
+            ("bio_2.dat", "请帮我总结基因表达谱与单细胞测序的差异分析结果并提取要点。".encode("utf-8")),
+            ("fin_1.dat", "请将这份季度财报资产负债表与现金流量表翻译成英文。".encode("utf-8")),
+            ("fin_2.dat", "帮我把资产负债表和现金流量表的财务附注翻译成英文。".encode("utf-8")),
+            ("opaque.dat", b"\x00\xff\x81\xfe\x02\x99\xaa\xbb"),
+        ]
+        uploaded = self.upload_files(docs)
+        self.drain_worker()
+
+        # Before 3-pass induction, NO predefined taxonomy codes (like STEM / TRANSLATE) should be assigned
+        pre_bundle = self.client.get(f'/files/{uploaded[0]["id"]}/clauses').json()
+        pre_summary = pre_bundle["classification_summary"]
+        self.assertFalse(pre_summary["topic"]["classified"])
+        self.assertFalse(pre_summary["task"]["classified"])
+        self.assertEqual(pre_summary["topic"]["status"], "pending_induction")
+        self.assertEqual(pre_summary["task"]["status"], "pending_induction")
+
+        # Run 3-pass programmatic screening for both topic and task
+        induce = self.client.post("/schemas/classification/induce")
+        self.assertEqual(induce.status_code, 200, induce.text)
+        payload = induce.json()
+        self.assertEqual(payload["topic"]["pass_count"], 3)
+        self.assertEqual(payload["task"]["pass_count"], 3)
+        self.assertEqual(len(payload["topic"]["passes"]), 3)
+        self.assertEqual(len(payload["task"]["passes"]), 3)
+        self.assertGreaterEqual(len(payload["topic"]["categories"]), 2)
+        self.assertGreaterEqual(len(payload["task"]["categories"]), 2)
+
+        # Verify induced codes are corpus-discovered (TOPIC_Sxx / TASK_Sxx), never predefined static codes
+        topic_codes = {c["code"] for c in payload["topic"]["categories"]}
+        task_codes = {c["code"] for c in payload["task"]["categories"]}
+        self.assertTrue(all(code.startswith("TOPIC_S") for code in topic_codes))
+        self.assertTrue(all(code.startswith("TASK_S") for code in task_codes))
+        self.assertNotIn("STEM", topic_codes)
+        self.assertNotIn("TRANSLATE", task_codes)
+
+        # GET /schemas/classification returns the persisted induced schemas
+        fetched = self.client.get("/schemas/classification").json()
+        self.assertEqual(fetched["topic"]["schema_version"], payload["topic"]["schema_version"])
+        self.assertEqual(fetched["task"]["schema_version"], payload["task"]["schema_version"])
+
+        # File detail clauses endpoint exposes explicit classification_summary for both topic & task
+        bio_bundle = self.client.get(f'/files/{uploaded[0]["id"]}/clauses').json()
+        bio_summary = bio_bundle["classification_summary"]
+        self.assertTrue(bio_summary["topic"]["classified"])
+        self.assertTrue(bio_summary["task"]["classified"])
+        self.assertEqual(bio_summary["topic"]["status"], "classified")
+        self.assertEqual(bio_summary["task"]["status"], "classified")
+        self.assertIn(bio_summary["topic"]["schema_code"], topic_codes)
+        self.assertIn(bio_summary["task"]["schema_code"], task_codes)
+        self.assertEqual(bio_summary["topic"]["decision_source"], "machine_induced")
+        self.assertEqual(bio_summary["task"]["decision_source"], "machine_induced")
+
+        # Opaque binary file clearly reports not classified / unsupported
+        opaque_bundle = self.client.get(f'/files/{uploaded[4]["id"]}/clauses').json()
+        opaque_summary = opaque_bundle["classification_summary"]
+        self.assertFalse(opaque_summary["topic"]["classified"])
+        self.assertEqual(opaque_summary["topic"]["status"], "unsupported")
+        self.assertIsNone(opaque_summary["topic"]["schema_code"])
+
+        # Human override updates classification_summary cleanly
+        ov_resp = self.client.post(
+            "/reviews/decision",
+            json={
+                "target_type": "file",
+                "target_id": uploaded[0]["id"],
+                "clause_key": "topic.classification",
+                "decision": "overridden",
+                "final_value": "CUSTOM_BIO_SCHEMA",
+                "reviewer_note": "人工指定生物学自定义 Schema",
+            },
+        )
+        self.assertEqual(ov_resp.status_code, 200, ov_resp.text)
+        updated_summary = ov_resp.json()["clause_bundle"]["classification_summary"]["topic"]
+        self.assertTrue(updated_summary["classified"])
+        self.assertEqual(updated_summary["schema_code"], "CUSTOM_BIO_SCHEMA")
+        self.assertEqual(updated_summary["decision_source"], "human_overridden")
 
 
 # ---------------------------------------------------------------------------

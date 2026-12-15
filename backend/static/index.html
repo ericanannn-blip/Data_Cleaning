@@ -197,7 +197,10 @@
             待审核队列
             <span id="review-total-count" class="count-badge">0</span>
           </h1>
-          <button id="refresh-review" class="button button-secondary" type="button">刷新队列</button>
+          <div class="inspector-actions">
+            <button id="review-induce-schema" class="button button-primary" type="button">运行 3 轮筛选生成新 Schema</button>
+            <button id="refresh-review" class="button button-secondary" type="button">刷新队列</button>
+          </div>
         </div>
         <div class="results-toolbar review-toolbar">
           <input id="review-search" type="search" placeholder="搜索文件名、记忆标题或条款" aria-label="搜索待审核队列" />
@@ -320,12 +323,17 @@
       <section id="workspace-taxonomy" class="workspace-panel" role="tabpanel" aria-labelledby="tab-taxonomy" tabindex="0" hidden>
         <div class="section-heading">
           <h1>
-            <span id="taxonomy-heading">分类规则</span>
+            <span id="taxonomy-heading">分类规则与自动归纳 Schema</span>
             <span id="taxonomy-version" class="count-badge">—</span>
           </h1>
-          <button id="refresh-taxonomy" class="button button-secondary" type="button">刷新</button>
+          <div class="inspector-actions">
+            <button id="induce-schema-button" class="button button-primary workbench-only" type="button">运行 3 轮筛选生成新 Schema</button>
+            <button id="refresh-taxonomy" class="button button-secondary" type="button">刷新</button>
+          </div>
         </div>
-        <p id="taxonomy-note" class="section-note">选择文件查看分类状态，选择规则查看判断条件。</p>
+        <p id="taxonomy-note" class="section-note">所有文件先经过 3 轮程序筛选（语料特征提取 → 共现聚类合并 → 全量回扫归类）自动形成新的 Topic 与 Task Schema，不依赖预定义旧 Schema。</p>
+        <div id="taxonomy-induce-feedback" class="notice hidden" role="status" aria-live="polite"></div>
+        <section id="induced-schema-passes" class="data-surface induced-passes-panel workbench-only hidden" aria-label="3 轮程序筛选概况"></section>
         <details class="data-surface taxonomy-file-section">
           <summary>
             查看文件的分类状态
@@ -357,7 +365,7 @@
               <option value="subtype">图片子类型 (subtype)</option>
             </select>
             <select id="override-code" aria-label="目标类别代码">
-              <option value="STEM">数理与自然科学 (STEM)</option>
+              <option value="">请先运行 3 轮筛选生成 Schema</option>
             </select>
             <select id="override-strength" aria-label="规则强度">
               <option value="strong">强命中 (strong)</option>

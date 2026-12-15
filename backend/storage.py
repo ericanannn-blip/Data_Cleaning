@@ -189,7 +189,7 @@ class Storage:
         self.settings.upload_dir.mkdir(parents=True, exist_ok=True)
         self.settings.reverse_cache_dir.mkdir(parents=True, exist_ok=True)
         with self.connect() as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] > 3:
+            if connection.execute("PRAGMA user_version").fetchone()[0] > 4:
                 raise RuntimeError("Database schema is newer than this application")
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript("""
@@ -301,7 +301,14 @@ class Storage:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS rule_overrides_enabled ON rule_overrides(enabled, axis);
-                PRAGMA user_version = 3;
+                CREATE TABLE IF NOT EXISTS induced_schemas (
+                    axis TEXT PRIMARY KEY CHECK(axis IN ('topic','task')),
+                    schema_version TEXT NOT NULL,
+                    pass_count INTEGER NOT NULL DEFAULT 3,
+                    schema_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 4;
             """)
             connection.execute("INSERT OR IGNORE INTO jobs(file_id) SELECT id FROM files")
         # Do not remove raw orphans: a database restore may need those bytes.
@@ -1389,6 +1396,47 @@ class Storage:
                         "clauses": clauses,
                     })
         return records
+
+    def save_induced_schema(self, axis: str, schema_doc: dict) -> dict:
+        if axis not in {"topic", "task"}:
+            raise ValueError(f"Invalid induced schema axis: {axis}")
+        now = str(schema_doc.get("updated_at") or _utc_now())
+        schema_version = str(schema_doc.get("schema_version") or "induced-v1")
+        pass_count = int(schema_doc.get("pass_count") or 3)
+        payload = {**schema_doc, "axis": axis, "schema_version": schema_version, "pass_count": pass_count, "updated_at": now}
+        with self.write_lock, self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT INTO induced_schemas(axis, schema_version, pass_count, schema_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(axis) DO UPDATE SET
+                       schema_version=excluded.schema_version,
+                       pass_count=excluded.pass_count,
+                       schema_json=excluded.schema_json,
+                       updated_at=excluded.updated_at""",
+                (axis, schema_version, pass_count, _json_dumps(payload), now),
+            )
+        return payload
+
+    def get_induced_schema(self, axis: str) -> dict | None:
+        if axis not in {"topic", "task"}:
+            return None
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT schema_json FROM induced_schemas WHERE axis = ?",
+                (axis,),
+            ).fetchone()
+        return _json_loads(row["schema_json"], None) if row else None
+
+    def list_induced_schemas(self) -> dict[str, dict | None]:
+        result: dict[str, dict | None] = {"topic": None, "task": None}
+        with self.connect() as connection:
+            rows = connection.execute("SELECT axis, schema_json FROM induced_schemas").fetchall()
+        for row in rows:
+            axis = row["axis"]
+            if axis in result:
+                result[axis] = _json_loads(row["schema_json"], None)
+        return result
 
 
 def fsync_directory(path: Path):

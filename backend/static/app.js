@@ -55,6 +55,7 @@ const state = {
   disposeReviewPreview: null,
   overrides: [],
   overridesRequest: 0,
+  inducedSchemas: { topic: null, task: null },
   exportRequest: 0
 };
 const formatBytes = (bytes) => bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -1037,11 +1038,188 @@ function formatClauseValue(val) {
   if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") return String(val);
   if (Array.isArray(val)) return val.map((item) => typeof item === "object" ? (item.code || item.label || JSON.stringify(item)) : String(item)).join("、") || "（空）";
   if (typeof val === "object") {
+    if ("primary" in val || "candidates" in val) {
+      if (val.primary) {
+        const label = val.primary_label_zh && val.primary_label_zh !== val.primary ? `${val.primary_label_zh} (${val.primary})` : String(val.primary);
+        const extras = Array.isArray(val.candidates) ? val.candidates.filter((c) => c && c.code && c.code !== val.primary).slice(0, 2) : [];
+        return extras.length ? `${label}；其他候选：${extras.map((c) => `${c.label_zh || c.code} (${c.code})`).join("、")}` : label;
+      }
+      if (val.schema_source === "pending_induction") return "待运行 3 轮程序筛选生成新 Schema";
+      if (Array.isArray(val.candidates) && val.candidates.length) {
+        return `未归类（候选：${val.candidates.slice(0, 3).map((c) => `${c.label_zh || c.code} (${c.code})`).join("、")}）`;
+      }
+      return "未归类（无匹配候选）";
+    }
     if (val.code) return `${topicLabel(val.code)} (${val.code})`;
     if (val.label) return String(val.label);
     return JSON.stringify(val);
   }
   return String(val);
+}
+const classificationStatusMeta = {
+  classified: { text: "已归类", cls: "status-classified" },
+  pending_induction: { text: "未归类 · 待 3 轮筛选", cls: "status-pending" },
+  pending_review: { text: "未归类 · 证据不足", cls: "status-unclassified" },
+  conflicting: { text: "未归类 · 存在冲突", cls: "status-conflicting" },
+  unclassifiable: { text: "已标记无法归类", cls: "status-unsupported" },
+  unsupported: { text: "无可读正文 / 不支持", cls: "status-unsupported" },
+  pending: { text: "等待分析", cls: "status-pending" }
+};
+const decisionSourceLabels = {
+  machine_induced: "程序 3 轮筛选自动归类",
+  human_approved: "人工审核确认",
+  human_overridden: "人工改判指定 Schema",
+  human_unclassifiable: "人工标记无法归类",
+  pending: "尚未完成归类"
+};
+function buildClassificationSummaryFromClauses(clauses = [], hasAnalysis = true) {
+  const byKey = new Map((clauses || []).map((c) => [c.clause_key, c]));
+  const result = {};
+  for (const [axis, key] of [["topic", "topic.classification"], ["task", "task.classification"]]) {
+    const clause = byKey.get(key);
+    if (!clause) {
+      result[axis] = {
+        axis,
+        classified: false,
+        status: hasAnalysis ? "pending_induction" : "pending",
+        schema_code: null,
+        schema_label: null,
+        schema_version: null,
+        schema_source: null,
+        decision_source: "pending",
+        certainty: "uncertain",
+        candidates: [],
+        matched_terms: [],
+        reviewer_note: null
+      };
+      continue;
+    }
+    const val = clause.value && typeof clause.value === "object" ? clause.value : {};
+    const ev = clause.evidence && typeof clause.evidence === "object" ? clause.evidence : {};
+    const ar = clause.active_review;
+    let classified = false;
+    let status = "pending_review";
+    let schemaCode = null;
+    let schemaLabel = null;
+    let decisionSource = "pending";
+    if (ar?.decision) {
+      if (ar.decision === "unclassifiable") {
+        status = "unclassifiable";
+        decisionSource = "human_unclassifiable";
+      } else {
+        const fv = ar.decision === "overridden" ? (ar.final_value ?? clause.effective_value) : (ar.final_value ?? clause.effective_value ?? val);
+        if (typeof fv === "string" && fv.trim()) {
+          schemaCode = fv.trim();
+          schemaLabel = schemaCode;
+        } else if (fv && typeof fv === "object") {
+          schemaCode = fv.primary || fv.code || null;
+          schemaLabel = fv.primary_label_zh || fv.label_zh || schemaCode;
+        }
+        classified = Boolean(schemaCode);
+        status = classified ? "classified" : "pending_review";
+        decisionSource = ar.decision === "overridden" ? "human_overridden" : "human_approved";
+      }
+    } else if (clause.certainty === "certain" && val.primary) {
+      classified = true;
+      status = "classified";
+      schemaCode = val.primary;
+      schemaLabel = val.primary_label_zh || val.primary;
+      decisionSource = "machine_induced";
+    } else if (ev.reason === "awaiting_3pass_schema_induction" || val.schema_source === "pending_induction") {
+      status = "pending_induction";
+    } else if (clause.certainty === "unsupported") {
+      status = "unsupported";
+    } else if (clause.certainty === "conflicting") {
+      status = "conflicting";
+    }
+    const terms = Array.isArray(ev.matched_terms)
+      ? Array.from(new Set(ev.matched_terms.map((m) => typeof m === "object" ? m?.term : m).filter(Boolean)))
+      : [];
+    result[axis] = {
+      axis,
+      classified,
+      status,
+      schema_code: schemaCode,
+      schema_label: schemaLabel,
+      schema_version: val.schema_version || clause.rule_version || null,
+      schema_source: val.schema_source || null,
+      decision_source: decisionSource,
+      certainty: clause.certainty || "uncertain",
+      candidates: Array.isArray(val.candidates) ? val.candidates : [],
+      matched_terms: terms,
+      reviewer_note: ar?.reviewer_note || null
+    };
+  }
+  return result;
+}
+function renderClassificationOverview(summary, { onInduceSchema = null, onOpenReview = null } = {}) {
+  const section = element("section", "inspector-section classification-overview-section");
+  section.append(element("h3", "", "分类归属情况（Topic & Task）"));
+  const grid = element("div", "classification-overview-grid");
+  let needsInduction = false;
+  let needsReview = false;
+
+  for (const [axis, title] of [["topic", "Topic 分类（主题）"], ["task", "Task 分类（任务）"]]) {
+    const info = summary?.[axis] || { classified: false, status: "pending" };
+    const meta = classificationStatusMeta[info.status] || { text: info.classified ? "已归类" : "未归类", cls: info.classified ? "status-classified" : "status-unclassified" };
+    if (info.status === "pending_induction") needsInduction = true;
+    if (["pending_review", "conflicting"].includes(info.status)) needsReview = true;
+
+    const card = element("article", `classification-status-card ${meta.cls}`);
+    const header = element("div", "clause-header");
+    header.append(
+      element("strong", "", title),
+      element("span", `certainty-badge ${info.classified ? "certainty-certain" : info.status === "conflicting" ? "certainty-conflicting" : info.status === "unsupported" || info.status === "unclassifiable" ? "certainty-unsupported" : "certainty-uncertain"}`, meta.text)
+    );
+    const assignedText = info.classified && info.schema_code
+      ? (info.schema_label && info.schema_label !== info.schema_code ? `${info.schema_label} (${info.schema_code})` : info.schema_code)
+      : "尚未归类到任何 Schema";
+    const schemaLine = element("p", "classification-schema-line");
+    schemaLine.append(
+      element("span", "classification-field-label", "所属 Schema："),
+      element("strong", info.classified ? "classification-schema-value" : "workspace-status", assignedText)
+    );
+    const metaParts = [
+      `归类状态：${info.classified ? "已归类" : "未归类"}`,
+      decisionSourceLabels[info.decision_source] || "",
+      info.schema_version ? `Schema ${info.schema_version}` : ""
+    ].filter(Boolean);
+    card.append(header, schemaLine, element("p", "clause-meta", metaParts.join(" · ")));
+
+    if (!info.classified && Array.isArray(info.candidates) && info.candidates.length) {
+      const candText = info.candidates.slice(0, 3).map((c) => `${c.label_zh || c.code} (${c.code})`).join("、");
+      card.append(element("p", "clause-meta", `候选 Schema：${candText}`));
+    }
+    if (Array.isArray(info.matched_terms) && info.matched_terms.length) {
+      const evRow = element("div", "pill-row");
+      evRow.append(element("span", "workspace-status", "命中词："));
+      for (const term of info.matched_terms.slice(0, 6)) evRow.append(element("mark", "evidence-mark", term));
+      card.append(evRow);
+    }
+    if (info.reviewer_note) {
+      card.append(element("p", "clause-meta", `审核备注：${info.reviewer_note}`));
+    }
+    grid.append(card);
+  }
+
+  section.append(grid);
+  if ((needsInduction && typeof onInduceSchema === "function") || (needsReview && typeof onOpenReview === "function")) {
+    const actionRow = element("div", "inspector-actions");
+    if (needsInduction && typeof onInduceSchema === "function") {
+      const btn = element("button", "button button-primary", "运行 3 轮筛选生成 Schema 并归类");
+      btn.type = "button";
+      btn.addEventListener("click", () => onInduceSchema(btn));
+      actionRow.append(btn);
+    }
+    if (needsReview && typeof onOpenReview === "function") {
+      const revBtn = element("button", "button button-secondary", "前往待审核队列裁决");
+      revBtn.type = "button";
+      revBtn.addEventListener("click", onOpenReview);
+      actionRow.append(revBtn);
+    }
+    section.append(actionRow);
+  }
+  return section;
 }
 function renderClauseSummaryList(clauses = [], { onOpenReview = null } = {}) {
   const section = element("section", "inspector-section");
@@ -1279,6 +1457,7 @@ async function showDetails(id, trigger = document.activeElement) {
     for (const [label, suffix, fallback] of [["下载原件", "/download", file.original_name], ["按格式下载", "/download?name=detected", file.original_name], ["下载 Schema", "/schemas?download=1", `${id}.schema.json`]]) {
       actions.append(downloadLink(label, path + suffix, fallback, feedback));
     }
+    const classificationPanel = element("div");
     const clausesPanel = element("div");
     const analysisPanel = element("div");
     analysisPanel.setAttribute("aria-live", "polite");
@@ -1290,8 +1469,10 @@ async function showDetails(id, trigger = document.activeElement) {
       refresh.disabled = true;
       reprocess.disabled = true;
       analysisPanel.replaceChildren(element("p", "detail-notice", runAgain ? "正在重新分析…" : "正在读取分析…"));
+      let hasAnalysis = false;
       try {
         const reading = runAgain ? await api(`${path}/reprocess`, { method: "POST" }) : await api(`${path}/analysis`);
+        hasAnalysis = Boolean(reading?.analysis);
         if (isCurrent()) renderFileAnalysis(analysisPanel, file, reading);
       } catch (error) {
         if (isCurrent()) analysisPanel.replaceChildren(element("p", "detail-notice", `分析读取失败：${error.message}`));
@@ -1304,14 +1485,30 @@ async function showDetails(id, trigger = document.activeElement) {
           const clauseData = await api(`${path}/clauses`);
           if (isCurrent()) {
             const list = clauseData.clauses || [...(clauseData.universal || []), ...(clauseData.type_specific || [])];
-            clausesPanel.replaceChildren(renderClauseSummaryList(list, {
-              onOpenReview: () => {
-                $("detail-dialog").close();
-                switchWorkspace("review");
+            const clsSummary = clauseData.classification_summary || buildClassificationSummaryFromClauses(list, hasAnalysis);
+            const openReview = () => {
+              $("detail-dialog").close();
+              switchWorkspace("review");
+            };
+            classificationPanel.replaceChildren(renderClassificationOverview(clsSummary, {
+              onOpenReview: openReview,
+              onInduceSchema: async (btn) => {
+                btn.disabled = true;
+                btn.textContent = "正在执行 3 轮筛选…";
+                try {
+                  await triggerSchemaInduction(null);
+                  if (isCurrent()) await loadAnalysis(false);
+                } finally {
+                  btn.disabled = false;
+                }
               }
             }));
+            clausesPanel.replaceChildren(renderClauseSummaryList(list, { onOpenReview: openReview }));
           }
         } catch {
+          if (isCurrent()) {
+            classificationPanel.replaceChildren(renderClassificationOverview(buildClassificationSummaryFromClauses([], hasAnalysis)));
+          }
         }
       }
     };
@@ -1321,7 +1518,7 @@ async function showDetails(id, trigger = document.activeElement) {
     if (state.limits?.reprocess) actions.append(reprocess);
     target.append(summary, actions, feedback);
     if (preview) target.append(preview.panel);
-    if (isWorkbenchEnabled()) target.append(clausesPanel);
+    if (isWorkbenchEnabled()) target.append(classificationPanel, clausesPanel);
     target.append(analysisPanel);
     await loadAnalysis();
   } catch (error) {
@@ -1336,8 +1533,8 @@ function visibleWorkspaceModes() {
 }
 function applyWorkbenchCapabilities() {
   const enabled = isWorkbenchEnabled();
-  for (const id of ["tab-memories", "tab-review", "tab-export", "rule-overrides-section"]) {
-    $(id).classList.toggle("hidden", !enabled);
+  for (const id of ["tab-memories", "tab-review", "tab-export", "rule-overrides-section", "induce-schema-button"]) {
+    $(id)?.classList.toggle("hidden", !enabled);
   }
 }
 function rememberedWorkspace() {
@@ -1602,11 +1799,109 @@ async function inspectSchemaFile(file) {
 function ruleText(value) {
   return typeof value === "string" ? value : value == null ? "未提供" : JSON.stringify(value);
 }
+function renderInducedPassesSummary() {
+  const panel = $("induced-schema-passes");
+  if (!panel) return;
+  if (!isWorkbenchEnabled()) {
+    panel.classList.add("hidden");
+    return;
+  }
+  const topic = state.inducedSchemas?.topic;
+  const task = state.inducedSchemas?.task;
+  panel.classList.remove("hidden");
+  panel.replaceChildren();
+  if (!topic && !task) {
+    panel.append(element("p", "workspace-status", "尚未执行 3 轮程序筛选。上传并分析文件后，系统会自动或在点击“运行 3 轮筛选生成新 Schema”后，基于语料自动归纳新的 Topic 与 Task Schema。"));
+    return;
+  }
+  const grid = element("div", "induced-passes-grid");
+  for (const [axisLabel, doc] of [["Topic Schema（主题）", topic], ["Task Schema（任务）", task]]) {
+    const box = element("div", "pass-axis-box");
+    const head = element("div", "clause-header");
+    head.append(
+      element("strong", "", axisLabel),
+      element("span", "count-badge", doc ? `${(doc.categories || []).length} 个新 Schema` : "未生成")
+    );
+    box.append(head);
+    if (!doc) {
+      box.append(element("p", "workspace-status", "尚未生成"));
+    } else {
+      const steps = element("ol", "pass-steps-list");
+      for (const p of doc.passes || []) {
+        let desc = p.name || `第 ${p.pass} 轮`;
+        if (p.pass === 1) {
+          desc += `：扫描 ${p.documents_scanned ?? 0} 份（可读 ${p.readable_documents ?? 0} 份），提取 ${p.raw_candidate_terms ?? 0} 词 → 筛留 ${p.filtered_terms ?? 0} 词`;
+        } else if (p.pass === 2) {
+          desc += `：初始 ${p.initial_clusters ?? 0} 簇 → 合并 ${p.merged_clusters ?? 0} 簇 → 形成 ${p.final_schema_count ?? 0} 个新 Schema`;
+        } else if (p.pass === 3) {
+          desc += `：回扫 ${p.targets_scored ?? 0} 份（已归类 ${p.certain_count ?? 0} · 冲突 ${p.conflicting_count ?? 0} · 待审 ${p.uncertain_count ?? 0} · 无正文 ${p.unsupported_count ?? 0}）`;
+        }
+        steps.append(element("li", "", desc));
+      }
+      box.append(steps, element("p", "clause-meta", `版本：${doc.schema_version || "—"}`));
+    }
+    grid.append(box);
+  }
+  panel.append(grid);
+}
+async function loadInducedSchemas() {
+  if (!isWorkbenchEnabled()) return state.inducedSchemas;
+  try {
+    const data = await api("/schemas/classification");
+    state.inducedSchemas = {
+      topic: data?.topic || null,
+      task: data?.task || null
+    };
+    populateOverrideCodes();
+    renderInducedPassesSummary();
+  } catch {
+  }
+  return state.inducedSchemas;
+}
+async function triggerSchemaInduction(feedbackId = "taxonomy-induce-feedback") {
+  const buttons = [$("induce-schema-button"), $("review-induce-schema")].filter(Boolean);
+  for (const btn of buttons) btn.disabled = true;
+  if (feedbackId) notice(feedbackId, "正在对全部文件执行 3 轮程序筛选并生成新的 Topic / Task Schema…");
+  try {
+    const res = await api("/schemas/classification/induce", { method: "POST" });
+    state.inducedSchemas = {
+      topic: res?.topic || null,
+      task: res?.task || null
+    };
+    const topicCount = state.inducedSchemas.topic?.categories?.length ?? 0;
+    const taskCount = state.inducedSchemas.task?.categories?.length ?? 0;
+    populateOverrideCodes();
+    renderInducedPassesSummary();
+    if (state.workspace === "taxonomy") renderTaxonomy();
+    if (state.workspace === "review") await loadReviewQueue();
+    refreshReviewBadge();
+    if (feedbackId) {
+      notice(feedbackId, `3 轮程序筛选完成：已处理 ${res?.files_processed ?? 0} 个文件、${res?.memory_items_processed ?? 0} 条记忆，形成 ${topicCount} 个 Topic Schema 与 ${taskCount} 个 Task Schema。`);
+    }
+    return res;
+  } catch (error) {
+    if (feedbackId) notice(feedbackId, `3 轮筛选执行失败：${error.message}`, true);
+    throw error;
+  } finally {
+    for (const btn of buttons) btn.disabled = false;
+  }
+}
 function renderTaxonomy() {
-  const taxonomy = state.taxonomy;
-  if (!taxonomy) return;
   const query = $("taxonomy-search").value.trim().toLocaleLowerCase(), axis = $("taxonomy-axis").value;
-  const entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomy[kind] || {}).map(([code, rule]) => ({ kind, code, rule, key: `${kind}:${code}` })));
+  let entries = [];
+  if (isWorkbenchEnabled()) {
+    const topicCats = state.inducedSchemas?.topic?.categories || [];
+    const taskCats = state.inducedSchemas?.task?.categories || [];
+    entries = [
+      ...topicCats.map((cat) => ({ kind: "topics", code: cat.code, rule: cat, key: `topics:${cat.code}` })),
+      ...taskCats.map((cat) => ({ kind: "tasks", code: cat.code, rule: cat, key: `tasks:${cat.code}` }))
+    ];
+    renderInducedPassesSummary();
+  } else {
+    const taxonomy = state.taxonomy;
+    if (!taxonomy) return;
+    entries = ["topics", "tasks"].flatMap((kind) => Object.entries(taxonomy[kind] || {}).map(([code, rule]) => ({ kind, code, rule, key: `${kind}:${code}` })));
+  }
   const visible = entries.filter(({ kind, code, rule }) => (axis === "all" || axis === kind) && `${code} ${JSON.stringify(rule)}`.toLocaleLowerCase().includes(query));
   if (!visible.some((entry) => entry.key === state.selectedRule)) state.selectedRule = visible[0]?.key || null;
   $("taxonomy-cards").replaceChildren();
@@ -1615,7 +1910,8 @@ function renderTaxonomy() {
     button.type = "button";
     button.dataset.ruleKey = key;
     button.setAttribute("aria-pressed", String(key === state.selectedRule));
-    button.append(element("span", "", rule.label_zh || code), element("span", "", kind === "topics" ? "主题" : "任务"));
+    const countSuffix = rule.assigned_count != null ? ` · ${rule.assigned_count} 项` : "";
+    button.append(element("span", "", rule.label_zh || code), element("span", "", `${kind === "topics" ? "主题" : "任务"}${countSuffix}`));
     button.addEventListener("click", () => {
       state.selectedRule = key;
       for (const item of $("taxonomy-cards").children) item.setAttribute("aria-pressed", String(item.dataset.ruleKey === key));
@@ -1623,19 +1919,46 @@ function renderTaxonomy() {
     });
     $("taxonomy-cards").append(button);
   }
-  $("taxonomy-status").textContent = visible.length ? `${visible.length} 条规则` : "没有匹配的规则";
+  $("taxonomy-status").textContent = visible.length
+    ? `${visible.length} 个新 Schema 类目`
+    : (isWorkbenchEnabled() ? "尚未生成新 Schema，请先点击上方“运行 3 轮筛选生成新 Schema”。" : "没有匹配的规则");
   renderTaxonomyRule(visible.find((entry) => entry.key === state.selectedRule));
 }
 function renderTaxonomyRule(selected) {
   const detail = $("taxonomy-rule-detail");
   detail.replaceChildren();
   if (!selected) {
-    detail.append(element("p", "workspace-status", "换一个关键词或规则范围。"));
+    detail.append(element("p", "workspace-status", isWorkbenchEnabled() ? "运行 3 轮程序筛选后，在此查看每个自动归纳 Schema 的核心特征词与归属数量。" : "换一个关键词或规则范围。"));
     return;
   }
   const { code, rule } = selected;
   detail.append(element("h2", "", rule.label_zh || code));
   const list = element("dl");
+  if (isWorkbenchEnabled() && (rule.strong_terms || rule.support_terms)) {
+    const rows = [
+      ["Schema 代码", code],
+      ["已归类条目数", String(rule.assigned_count ?? rule.cluster_member_count ?? 0)],
+      ["核心强特征词", (rule.strong_terms || []).join("、") || "无"],
+      ["辅助支持词", (rule.support_terms || []).join("、") || "无"],
+      ["归纳说明", ruleText(rule.include)],
+      ["边界说明", ruleText(rule.boundary)]
+    ];
+    for (const [title, val] of rows) {
+      const row = element("div");
+      row.append(element("dt", "", title), element("dd", "", val));
+      list.append(row);
+    }
+    detail.append(list);
+    if (Array.isArray(rule.sample_targets) && rule.sample_targets.length) {
+      const sampleSec = element("div", "inspector-section");
+      sampleSec.append(element("h3", "", "代表样本"));
+      const ul = element("ul");
+      for (const s of rule.sample_targets) ul.append(element("li", "", s.title || s.target_id));
+      sampleSec.append(ul);
+      detail.append(sampleSec);
+    }
+    return;
+  }
   for (const [title, key] of [["纳入标准", "include"], ["排除标准", "exclude"], ["边界说明", "boundary"]]) {
     const row = element("div");
     row.append(element("dt", "", title), element("dd", "", ruleText(rule[key])));
@@ -1648,14 +1971,24 @@ function renderTaxonomyRule(selected) {
 }
 async function loadTaxonomy() {
   const token = ++state.taxonomyRequest;
-  $("taxonomy-status").textContent = "正在读取设计 Schema 的分类词表…";
+  $("taxonomy-status").textContent = isWorkbenchEnabled() ? "正在读取 3 轮程序筛选生成的 Schema…" : "正在读取设计 Schema 的分类词表…";
   $("refresh-taxonomy").disabled = true;
   try {
-    const data = await api("/taxonomy");
-    if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
-    state.taxonomy = data;
-    $("taxonomy-version").textContent = `v${data.reference?.version || "未声明"}`;
-    renderTaxonomy();
+    if (isWorkbenchEnabled()) {
+      const data = await api("/schemas/classification");
+      if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
+      state.inducedSchemas = { topic: data?.topic || null, task: data?.task || null };
+      const ver = state.inducedSchemas.topic?.schema_version || state.inducedSchemas.task?.schema_version || "待生成";
+      $("taxonomy-version").textContent = ver;
+      populateOverrideCodes();
+      renderTaxonomy();
+    } else {
+      const data = await api("/taxonomy");
+      if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
+      state.taxonomy = data;
+      $("taxonomy-version").textContent = `v${data.reference?.version || "未声明"}`;
+      renderTaxonomy();
+    }
   } catch (error) {
     if (token === state.taxonomyRequest && state.workspace === "taxonomy") {
       $("taxonomy-cards").replaceChildren();
@@ -1881,16 +2214,34 @@ async function showMemoryDetail(itemId, trigger = document.activeElement) {
       actions.append(openParent);
     }
     const clauses = clauseData.clauses || [...(clauseData.universal || []), ...(clauseData.type_specific || [])];
+    const clsSummary = clauseData.classification_summary || buildClassificationSummaryFromClauses(clauses, true);
     const terms = extractEvidenceTerms(clauses);
     const messages = item.preview?.messages || item.messages || [];
     const convSection = element("section", "inspector-section");
     convSection.append(element("h3", "", `对话内容 (${messages.length} 条消息)`), buildConversationCards(messages, terms));
-    target.append(summary, actions, convSection, renderClauseSummaryList(clauses, {
-      onOpenReview: () => {
-        $("detail-dialog").close();
-        switchWorkspace("review");
-      }
-    }));
+    const openReview = () => {
+      $("detail-dialog").close();
+      switchWorkspace("review");
+    };
+    target.append(
+      summary,
+      actions,
+      renderClassificationOverview(clsSummary, {
+        onOpenReview: openReview,
+        onInduceSchema: async (btn) => {
+          btn.disabled = true;
+          btn.textContent = "正在执行 3 轮筛选…";
+          try {
+            await triggerSchemaInduction(null);
+            if (isCurrent()) await showMemoryDetail(itemId, trigger);
+          } finally {
+            btn.disabled = false;
+          }
+        }
+      }),
+      convSection,
+      renderClauseSummaryList(clauses, { onOpenReview: openReview })
+    );
   } catch (error) {
     if (isCurrent()) $("detail-body").replaceChildren(element("p", "dialog-message", `读取失败：${error.message}`));
   }
@@ -1972,11 +2323,15 @@ function inferAxisFromClauseKey(clauseKey) {
 }
 function codeChoicesForAxis(axis) {
   if (axis === "subtype") return subtypeOptions;
+  if (isWorkbenchEnabled() && (axis === "topic" || axis === "task")) {
+    const cats = state.inducedSchemas?.[axis]?.categories || [];
+    return cats.map((cat) => [cat.code, `${cat.label_zh || cat.code} (${cat.code})`]);
+  }
   const source = axis === "task" ? state.taxonomy?.tasks : (state.taxonomy?.topics || state.limits?.topic_labels);
   if (source && typeof source === "object") {
     return Object.entries(source).map(([code, val]) => [code, typeof val === "string" ? `${val} (${code})` : `${val.label_zh || code} (${code})`]);
   }
-  return [["STEM", "数理与自然科学 (STEM)"], ["SOFTWARE", "软件工程与代码 (SOFTWARE)"]];
+  return [];
 }
 async function submitClauseDecision(payload) {
   notice("review-feedback", "正在提交人工裁决…");
@@ -2066,17 +2421,22 @@ function buildReviewClauseCard(clause) {
   const axis = inferAxisFromClauseKey(clause.clause_key);
   const valueSelect = element("select");
   valueSelect.setAttribute("aria-label", `选择 ${clause.clause_key} 改判值`);
-  const blankOpt = element("option", "", "选择推荐代码（或右侧手动输入）");
+  const choices = codeChoicesForAxis(axis);
+  const blankOpt = element(
+    "option",
+    "",
+    choices.length ? "选择新 Schema 代码（或右侧手动输入）" : "请先运行 3 轮筛选生成 Schema（或右侧手动输入）"
+  );
   blankOpt.value = "";
   valueSelect.append(blankOpt);
-  for (const [code, label] of codeChoicesForAxis(axis)) {
+  for (const [code, label] of choices) {
     const opt = element("option", "", label);
     opt.value = code;
     valueSelect.append(opt);
   }
   const valueInput = element("input");
   valueInput.type = "text";
-  valueInput.placeholder = "改判值（如 STEM / screenshot）";
+  valueInput.placeholder = axis === "task" ? "改判值（如 TASK_S01 或自定义名称）" : axis === "topic" ? "改判值（如 TOPIC_S01 或自定义名称）" : "改判值（如 screenshot / photo）";
   valueInput.setAttribute("aria-label", `${clause.clause_key} 改判值`);
   valueSelect.addEventListener("change", () => {
     if (valueSelect.value) valueInput.value = valueSelect.value;
@@ -2281,6 +2641,7 @@ async function loadReviewQueue() {
   const token = ++state.reviewRequest;
   $("refresh-review").disabled = true;
   try {
+    if (isWorkbenchEnabled()) await loadInducedSchemas();
     const params = new URLSearchParams({ limit: "100", offset: "0" });
     const status = $("review-status-filter").value || "pending";
     const certainty = $("review-certainty-filter").value || "all";
@@ -2316,7 +2677,14 @@ function populateOverrideCodes() {
   const select = $("override-code");
   const current = select.value;
   select.replaceChildren();
-  for (const [code, label] of codeChoicesForAxis(axis)) {
+  const choices = codeChoicesForAxis(axis);
+  if (!choices.length) {
+    const emptyOpt = element("option", "", "请先运行 3 轮筛选生成 Schema");
+    emptyOpt.value = "";
+    select.append(emptyOpt);
+    return;
+  }
+  for (const [code, label] of choices) {
     const opt = element("option", "", label);
     opt.value = code;
     select.append(opt);
@@ -2487,6 +2855,8 @@ $("clear-memories-parent").addEventListener("click", () => {
   $("memories-parent-filter").value = "all";
   loadMemories(false);
 });
+$("induce-schema-button")?.addEventListener("click", () => triggerSchemaInduction("taxonomy-induce-feedback"));
+$("review-induce-schema")?.addEventListener("click", () => triggerSchemaInduction("review-feedback"));
 $("refresh-review").addEventListener("click", loadReviewQueue);
 $("review-search").addEventListener("input", loadReviewQueue);
 $("review-status-filter").addEventListener("change", loadReviewQueue);

@@ -535,24 +535,46 @@ def _classify_axis(
     is_visual_only: bool = False,
     text_source: str = "extracted_text",
     rule_overrides: list[dict[str, Any]] | None = None,
+    induced_schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run deterministic rule scoring + override merging + 4-state certainty machine."""
-    base_rules = BASE_TOPIC_RULES if axis == "topic" else BASE_TASK_RULES
-    base_version = TOPIC_RULES_VERSION if axis == "topic" else TASK_RULES_VERSION
-    labels = TOPIC_LABELS if axis == "topic" else TASK_LABELS
+    """Run deterministic rule scoring strictly against the 3-pass induced schema + local overrides.
+
+    Predefined static taxonomies are intentionally NOT used here; files must first
+    go through multi-pass programmatic screening to form a new corpus-specific schema.
+    """
+    categories = (
+        list(induced_schema.get("categories") or [])
+        if isinstance(induced_schema, dict)
+        else []
+    )
+    has_induced = bool(categories)
+    schema_version = (
+        str(induced_schema.get("schema_version") or "induced-v1")
+        if has_induced
+        else "pending-induction"
+    )
+    schema_source = "induced_3pass" if has_induced else "pending_induction"
+    labels: dict[str, str] = {
+        str(cat["code"]): str(cat.get("label_zh") or cat["code"])
+        for cat in categories
+        if isinstance(cat, dict) and cat.get("code")
+    }
     list_key = "topics" if axis == "topic" else "tasks"
 
     if is_unreadable:
         return {
             "value": {
+                "classified": False,
                 "primary": None,
                 "primary_label_zh": None,
+                "schema_version": schema_version if has_induced else None,
+                "schema_source": schema_source,
                 "candidates": [],
                 list_key: [],
             },
             "certainty": "unsupported",
             "rule_id": f"{axis}:unsupported",
-            "rule_version": base_version,
+            "rule_version": schema_version,
             "evidence": {
                 "reason": "unreadable_or_opaque_binary",
                 "matched_terms": [],
@@ -566,14 +588,17 @@ def _classify_axis(
     if is_visual_only:
         return {
             "value": {
+                "classified": False,
                 "primary": None,
                 "primary_label_zh": None,
+                "schema_version": schema_version if has_induced else None,
+                "schema_source": schema_source,
                 "candidates": [],
                 list_key: [],
             },
             "certainty": "uncertain",
             "rule_id": f"{axis}:visual_only_no_text",
-            "rule_version": base_version,
+            "rule_version": schema_version,
             "evidence": {
                 "reason": "visual_only_no_text",
                 "matched_terms": [],
@@ -588,14 +613,17 @@ def _classify_axis(
     if not raw_text:
         return {
             "value": {
+                "classified": False,
                 "primary": None,
                 "primary_label_zh": None,
+                "schema_version": schema_version if has_induced else None,
+                "schema_source": schema_source,
                 "candidates": [],
                 list_key: [],
             },
             "certainty": "uncertain",
             "rule_id": f"{axis}:empty_text",
-            "rule_version": base_version,
+            "rule_version": schema_version,
             "evidence": {
                 "reason": "empty_extracted_text",
                 "matched_terms": [],
@@ -610,13 +638,50 @@ def _classify_axis(
     normalized = normalize(bounded)
     overrides = _active_overrides(rule_overrides, axis)
 
-    # Merge base rules and active overrides per code
+    if not has_induced and not overrides:
+        return {
+            "value": {
+                "classified": False,
+                "primary": None,
+                "primary_label_zh": None,
+                "schema_version": None,
+                "schema_source": "pending_induction",
+                "candidates": [],
+                list_key: [],
+            },
+            "certainty": "uncertain",
+            "rule_id": f"{axis}:awaiting_schema_induction",
+            "rule_version": "pending-induction",
+            "evidence": {
+                "reason": "awaiting_3pass_schema_induction",
+                "matched_terms": [],
+                "matched_overrides": [],
+                "excluded_codes": [],
+                "text_length": len(raw_text),
+                "text_source": text_source,
+            },
+        }
+
+    base_version = schema_version if has_induced else "rule-override-only"
+    if not has_induced and overrides:
+        schema_source = "rule_override_only"
+
+    # Build scoring dictionary exclusively from the 3-pass induced schema + active overrides
     merged_codes: dict[str, tuple[list[tuple[str, str, int, re.Pattern[str], Any]], list[str]]] = {}
-    for code, (terms, suppressed_by) in base_rules.items():
-        merged_codes[code] = (
-            [(t, s, pts, pat, None) for t, s, pts, pat in terms],
-            list(suppressed_by),
-        )
+    for cat in categories:
+        if not isinstance(cat, dict) or not cat.get("code"):
+            continue
+        code = str(cat["code"])
+        compiled: list[tuple[str, str, int, re.Pattern[str], Any]] = []
+        for term in cat.get("strong_terms") or []:
+            t = str(term).strip()
+            if t:
+                compiled.append((t, "strong", 4, term_pattern(t), None))
+        for term in cat.get("support_terms") or []:
+            t = str(term).strip()
+            if t:
+                compiled.append((t, "support", 2, term_pattern(t), None))
+        merged_codes[code] = (compiled, [])
 
     strength_points = {"strong": 4, "support": 2, "exclude": 0}
     for ov in overrides:
@@ -735,8 +800,11 @@ def _classify_axis(
         weak_hits = [h for c in weak_sorted for h in c["hits"][:4]]
         return {
             "value": {
+                "classified": False,
                 "primary": None,
                 "primary_label_zh": None,
+                "schema_version": base_version,
+                "schema_source": schema_source,
                 "candidates": [
                     {
                         "code": c["code"],
@@ -804,8 +872,11 @@ def _classify_axis(
 
     return {
         "value": {
+            "classified": bool(certainty == "certain" and primary_code is not None),
             "primary": primary_code,
             "primary_label_zh": labels.get(primary_code, primary_code) if primary_code else None,
+            "schema_version": base_version,
+            "schema_source": schema_source,
             "candidates": [
                 {
                     "code": c["code"],
@@ -1410,6 +1481,8 @@ def generate_file_clauses(
     analysis: dict[str, Any],
     rule_overrides: list[dict[str, Any]] | None = None,
     existing_phashes: dict[str, str] | None = None,
+    induced_topic_schema: dict[str, Any] | None = None,
+    induced_task_schema: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate deterministic universal + type-specific clauses for a file record."""
     analysis = analysis if isinstance(analysis, dict) else {}
@@ -1562,6 +1635,7 @@ def generate_file_clauses(
         is_visual_only=is_visual_only,
         text_source=text_source,
         rule_overrides=rule_overrides,
+        induced_schema=induced_topic_schema,
     )
     clauses.append(
         _clause(
@@ -1579,6 +1653,7 @@ def generate_file_clauses(
         is_visual_only=is_visual_only,
         text_source=text_source,
         rule_overrides=rule_overrides,
+        induced_schema=induced_task_schema,
     )
     clauses.append(
         _clause(
@@ -1646,6 +1721,8 @@ def generate_memory_item_clauses(
     memory_item: dict[str, Any],
     parent_file_record: dict[str, Any] | None = None,
     rule_overrides: list[dict[str, Any]] | None = None,
+    induced_topic_schema: dict[str, Any] | None = None,
+    induced_task_schema: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate deterministic universal + conversation clauses for a memory_item."""
     parent = parent_file_record if isinstance(parent_file_record, dict) else {}
@@ -1742,6 +1819,7 @@ def generate_memory_item_clauses(
         is_visual_only=False,
         text_source="memory_item.extracted_text",
         rule_overrides=rule_overrides,
+        induced_schema=induced_topic_schema,
     )
     clauses.append(
         _clause(
@@ -1758,6 +1836,7 @@ def generate_memory_item_clauses(
         is_visual_only=False,
         text_source="memory_item.extracted_text",
         rule_overrides=rule_overrides,
+        induced_schema=induced_task_schema,
     )
     clauses.append(
         _clause(
@@ -1855,6 +1934,169 @@ def _normalize_stored_clause(
     return out
 
 
+def _extract_code_and_label(val: Any) -> tuple[str | None, str | None]:
+    if val is None:
+        return None, None
+    if isinstance(val, str):
+        cleaned = val.strip()
+        return (cleaned, cleaned) if cleaned else (None, None)
+    if isinstance(val, dict):
+        code = val.get("primary") or val.get("code")
+        if code:
+            code_str = str(code).strip()
+            label = val.get("primary_label_zh") or val.get("label_zh") or val.get("label") or code_str
+            return code_str, str(label)
+    if isinstance(val, list) and val:
+        return _extract_code_and_label(val[0])
+    return None, None
+
+
+def summarize_classification_clauses(
+    normalized_clauses: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Build explicit per-axis (topic & task) classification status for file detail display."""
+    by_key = {c["clause_key"]: c for c in normalized_clauses if isinstance(c, dict) and c.get("clause_key")}
+    summary: dict[str, dict[str, Any]] = {}
+
+    for axis, key in (("topic", "topic.classification"), ("task", "task.classification")):
+        clause = by_key.get(key)
+        if not clause:
+            summary[axis] = {
+                "axis": axis,
+                "classified": False,
+                "status": "pending",
+                "schema_code": None,
+                "schema_label": None,
+                "schema_version": None,
+                "schema_source": None,
+                "decision_source": "pending",
+                "certainty": "uncertain",
+                "candidates": [],
+                "matched_terms": [],
+                "reviewer_note": None,
+            }
+            continue
+
+        val = clause.get("value") if isinstance(clause.get("value"), dict) else {}
+        ev = clause.get("evidence") if isinstance(clause.get("evidence"), dict) else {}
+        certainty = str(clause.get("certainty") or "uncertain")
+        active_review = clause.get("active_review") if isinstance(clause.get("active_review"), dict) else None
+        candidates = list(val.get("candidates") or []) if isinstance(val.get("candidates"), list) else []
+        matched_terms = [
+            str(m["term"]) if isinstance(m, dict) and m.get("term") else str(m)
+            for m in (ev.get("matched_terms") or [])
+            if m
+        ]
+        # Deduplicate matched terms preserving order
+        seen_t: set[str] = set()
+        dedup_terms: list[str] = []
+        for t in matched_terms:
+            if t not in seen_t:
+                seen_t.add(t)
+                dedup_terms.append(t)
+
+        schema_version = val.get("schema_version") or clause.get("rule_version")
+        schema_source = val.get("schema_source") or "induced_3pass"
+
+        if active_review and active_review.get("decision"):
+            decision = str(active_review["decision"])
+            if decision == "unclassifiable":
+                summary[axis] = {
+                    "axis": axis,
+                    "classified": False,
+                    "status": "unclassifiable",
+                    "schema_code": None,
+                    "schema_label": None,
+                    "schema_version": schema_version,
+                    "schema_source": schema_source,
+                    "decision_source": "human_unclassifiable",
+                    "certainty": certainty,
+                    "candidates": candidates,
+                    "matched_terms": dedup_terms,
+                    "reviewer_note": active_review.get("reviewer_note"),
+                }
+                continue
+            if decision == "overridden":
+                code, label = _extract_code_and_label(active_review.get("final_value"))
+                if not code:
+                    code, label = _extract_code_and_label(clause.get("effective_value"))
+                summary[axis] = {
+                    "axis": axis,
+                    "classified": bool(code),
+                    "status": "classified" if code else "pending_review",
+                    "schema_code": code,
+                    "schema_label": label,
+                    "schema_version": schema_version,
+                    "schema_source": schema_source,
+                    "decision_source": "human_overridden",
+                    "certainty": certainty,
+                    "candidates": candidates,
+                    "matched_terms": dedup_terms,
+                    "reviewer_note": active_review.get("reviewer_note"),
+                }
+                continue
+            # approved
+            code, label = _extract_code_and_label(active_review.get("final_value"))
+            if not code:
+                code, label = _extract_code_and_label(clause.get("effective_value"))
+            if not code:
+                code, label = _extract_code_and_label(val)
+            summary[axis] = {
+                "axis": axis,
+                "classified": bool(code),
+                "status": "classified" if code else "pending_review",
+                "schema_code": code,
+                "schema_label": label,
+                "schema_version": schema_version,
+                "schema_source": schema_source,
+                "decision_source": "human_approved",
+                "certainty": certainty,
+                "candidates": candidates,
+                "matched_terms": dedup_terms,
+                "reviewer_note": active_review.get("reviewer_note"),
+            }
+            continue
+
+        code, label = _extract_code_and_label(val)
+        if certainty == "certain" and code:
+            status = "classified"
+            classified = True
+            decision_source = "machine_induced"
+        elif ev.get("reason") == "awaiting_3pass_schema_induction" or schema_source == "pending_induction":
+            status = "pending_induction"
+            classified = False
+            decision_source = "pending"
+        elif certainty == "unsupported":
+            status = "unsupported"
+            classified = False
+            decision_source = "pending"
+        elif certainty == "conflicting":
+            status = "conflicting"
+            classified = False
+            decision_source = "pending"
+        else:
+            status = "pending_review"
+            classified = False
+            decision_source = "pending"
+
+        summary[axis] = {
+            "axis": axis,
+            "classified": classified,
+            "status": status,
+            "schema_code": code if classified else None,
+            "schema_label": label if classified else None,
+            "schema_version": schema_version,
+            "schema_source": schema_source,
+            "decision_source": decision_source,
+            "certainty": certainty,
+            "candidates": candidates,
+            "matched_terms": dedup_terms,
+            "reviewer_note": None,
+        }
+
+    return summary
+
+
 def format_clause_bundle(
     target_type: str,
     target_id: str,
@@ -1893,6 +2135,7 @@ def format_clause_bundle(
             "pending_review": pending_review,
             "by_certainty": by_certainty,
         },
+        "classification_summary": summarize_classification_clauses(normalized),
         "universal": universal,
         "type_specific": type_specific,
         "clauses": normalized,

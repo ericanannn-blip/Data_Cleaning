@@ -337,6 +337,17 @@ def create_app(settings: Settings | None = None):
                              "representative_schema": json.loads(row["result"])["schema"]} for row in rows],
                 "limit": limit, "offset": offset}
 
+    @app.get("/schemas/classification")
+    def get_classification_schemas():
+        return storage.list_induced_schemas()
+
+    @app.post("/schemas/classification/induce")
+    async def induce_classification_schemas(axis: str | None = Query(None, max_length=16)):
+        if axis is not None and axis not in {"topic", "task"}:
+            raise HTTPException(400, "Invalid axis. Use 'topic' or 'task'.")
+        axes = (axis,) if axis else ("topic", "task")
+        return await run_in_threadpool(worker.induce_classification_schemas, axes)
+
     @app.post("/batches")
     def create_batch():
         return {"batch_id": storage.create_batch()}

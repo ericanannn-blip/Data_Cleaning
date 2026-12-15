@@ -16,10 +16,17 @@ from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
-from .clauses import generate_file_clauses, generate_memory_item_clauses, target_affected_by_override
+from .clauses import (
+    _extract_file_text,
+    generate_file_clauses,
+    generate_memory_item_clauses,
+    target_affected_by_override,
+)
 from .config import ROOT
 from .extraction import READER_VERSION
 from .extractors import extract_json_memories
+from .extractors.base import category_for_type
+from .schema_induction import induce_axis_schema
 from .topic_classification import POLICY_FINGERPRINT, classify_topic
 
 logger = logging.getLogger(__name__)
@@ -55,6 +62,7 @@ class Worker:
                                                    "dependencies": dependencies, **policy_options},
                                                    sort_keys=True).encode()).hexdigest()
         self.thread = Thread(target=self.run, name="content-reader", daemon=True)
+        self._needs_schema_induction = False
 
     def start(self):
         self.refresh_policy()
@@ -191,11 +199,14 @@ class Worker:
 
         rule_overrides = self.storage.list_rule_overrides(enabled_only=True)
         existing_phashes = self.storage.list_all_image_phashes()
+        induced_schemas = self.storage.list_induced_schemas()
         file_clauses = generate_file_clauses(
             file_record,
             result,
             rule_overrides=rule_overrides,
             existing_phashes=existing_phashes,
+            induced_topic_schema=induced_schemas.get("topic"),
+            induced_task_schema=induced_schemas.get("task"),
         )
         self.storage.upsert_item_clauses("file", file_id, file_clauses)
 
@@ -204,6 +215,8 @@ class Worker:
                 item,
                 parent_file_record=file_record,
                 rule_overrides=rule_overrides,
+                induced_topic_schema=induced_schemas.get("topic"),
+                induced_task_schema=induced_schemas.get("task"),
             )
             self.storage.upsert_item_clauses("memory_item", item["id"], item_clauses)
 
@@ -220,10 +233,181 @@ class Worker:
                 ).fetchone()
         return json.loads(row[0]) if row else None
 
+    def induce_classification_schemas(self, axes: tuple[str, ...] = ("topic", "task")) -> dict:
+        """Run 3-pass programmatic screening across all analyzed files & memory items to induce new schemas."""
+        valid_axes = tuple(ax for ax in axes if ax in {"topic", "task"})
+        if not valid_axes:
+            valid_axes = ("topic", "task")
+
+        corpus: list[dict] = []
+        file_entries: list[tuple[dict, dict]] = []
+        memory_entries: list[tuple[dict, dict | None]] = []
+
+        with self.storage.connect() as connection:
+            file_rows = connection.execute("SELECT id FROM files ORDER BY created_at ASC, id ASC").fetchall()
+            mem_rows = connection.execute(
+                "SELECT id, parent_file_id FROM memory_items ORDER BY created_at ASC, item_index ASC"
+            ).fetchall()
+
+        files_by_id: dict[str, dict] = {}
+        for row in file_rows:
+            file_record = self.storage.get_file(row["id"])
+            if not file_record:
+                continue
+            files_by_id[file_record["id"]] = file_record
+            analysis = self._latest_analysis_for_sha(file_record["sha256"])
+            if analysis is None:
+                continue
+            file_entries.append((file_record, analysis))
+            wb = analysis.get("workbench") if isinstance(analysis.get("workbench"), dict) else {}
+            detected_type = str(
+                wb.get("detected_type") or analysis.get("format") or file_record.get("detected_type") or "unknown"
+            ).lower()
+            category = str(wb.get("category") or category_for_type(detected_type, analysis.get("family")))
+            quality_flags = list(wb.get("quality_flags") or [])
+            extracted_text, _src = _extract_file_text(analysis, wb, category)
+            is_visual_only = category == "image" and (
+                "visual_only_no_text" in quality_flags or not extracted_text.strip()
+            )
+            is_unreadable = (
+                category in {"binary", "media"}
+                or "binary_opaque" in quality_flags
+                or "unreadable_binary" in quality_flags
+                or "encrypted_pdf" in quality_flags
+            ) and not extracted_text.strip()
+            corpus.append({
+                "target_type": "file",
+                "target_id": file_record["id"],
+                "title": file_record.get("original_name") or file_record["id"],
+                "extracted_text": extracted_text,
+                "is_unreadable": is_unreadable,
+                "is_visual_only": is_visual_only,
+                "metadata": wb.get("metadata") if isinstance(wb.get("metadata"), dict) else {},
+            })
+
+        for row in mem_rows:
+            mem_item = self.storage.get_memory_item(row["id"])
+            if not mem_item:
+                continue
+            parent_file = files_by_id.get(mem_item["parent_file_id"]) or self.storage.get_file(mem_item["parent_file_id"])
+            memory_entries.append((mem_item, parent_file))
+            corpus.append({
+                "target_type": "memory_item",
+                "target_id": mem_item["id"],
+                "title": mem_item.get("title") or f"item #{mem_item.get('item_index', 0)}",
+                "extracted_text": str(mem_item.get("extracted_text") or ""),
+                "is_unreadable": False,
+                "is_visual_only": False,
+                "metadata": {"source_format": mem_item.get("source_format")},
+            })
+
+        # Pass 1 & Pass 2: Induce new schema per axis
+        induced_map = self.storage.list_induced_schemas()
+        for axis in valid_axes:
+            schema_doc = induce_axis_schema(axis, corpus)
+            induced_map[axis] = self.storage.save_induced_schema(axis, schema_doc)
+
+        # Pass 3: Re-score and persist clauses across all targets using the newly induced schemas
+        rule_overrides = self.storage.list_rule_overrides(enabled_only=True)
+        existing_phashes = self.storage.list_all_image_phashes()
+        topic_schema = induced_map.get("topic")
+        task_schema = induced_map.get("task")
+
+        pass3_stats: dict[str, dict] = {
+            ax: {
+                "targets_scored": 0,
+                "certain_count": 0,
+                "conflicting_count": 0,
+                "uncertain_count": 0,
+                "unsupported_count": 0,
+                "assigned_by_code": {},
+            }
+            for ax in valid_axes
+        }
+
+        clauses_updated = 0
+
+        def _record_pass3(clauses: list[dict]):
+            for c in clauses:
+                ck = c.get("clause_key")
+                axis = "topic" if ck == "topic.classification" else ("task" if ck == "task.classification" else None)
+                if axis not in pass3_stats:
+                    continue
+                st = pass3_stats[axis]
+                st["targets_scored"] += 1
+                cert = c.get("certainty") or "uncertain"
+                key_name = f"{cert}_count"
+                if key_name in st:
+                    st[key_name] += 1
+                val = c.get("value") if isinstance(c.get("value"), dict) else {}
+                if cert == "certain" and val.get("primary"):
+                    code = str(val["primary"])
+                    st["assigned_by_code"][code] = st["assigned_by_code"].get(code, 0) + 1
+
+        for file_record, analysis in file_entries:
+            new_clauses = generate_file_clauses(
+                file_record,
+                analysis,
+                rule_overrides=rule_overrides,
+                existing_phashes=existing_phashes,
+                induced_topic_schema=topic_schema,
+                induced_task_schema=task_schema,
+            )
+            stored = self.storage.upsert_item_clauses("file", file_record["id"], new_clauses)
+            clauses_updated += len(stored)
+            _record_pass3(stored)
+
+        for mem_item, parent_file in memory_entries:
+            new_clauses = generate_memory_item_clauses(
+                mem_item,
+                parent_file_record=parent_file,
+                rule_overrides=rule_overrides,
+                induced_topic_schema=topic_schema,
+                induced_task_schema=task_schema,
+            )
+            stored = self.storage.upsert_item_clauses("memory_item", mem_item["id"], new_clauses)
+            clauses_updated += len(stored)
+            _record_pass3(stored)
+
+        # Update Pass 3 stats & assigned_count in stored induced schemas
+        for axis in valid_axes:
+            schema_doc = induced_map.get(axis)
+            if not isinstance(schema_doc, dict):
+                continue
+            st = pass3_stats[axis]
+            assigned_map = st["assigned_by_code"]
+            for cat in schema_doc.get("categories") or []:
+                if isinstance(cat, dict) and cat.get("code"):
+                    cat["assigned_count"] = int(assigned_map.get(str(cat["code"]), 0))
+            passes = list(schema_doc.get("passes") or [])
+            if len(passes) >= 3 and isinstance(passes[2], dict):
+                passes[2] = {
+                    **passes[2],
+                    "targets_scored": st["targets_scored"],
+                    "certain_count": st["certain_count"],
+                    "conflicting_count": st["conflicting_count"],
+                    "uncertain_count": st["uncertain_count"],
+                    "unsupported_count": st["unsupported_count"],
+                }
+                schema_doc["passes"] = passes
+            schema_doc["categories_by_code"] = {
+                c["code"]: c for c in (schema_doc.get("categories") or []) if isinstance(c, dict) and c.get("code")
+            }
+            induced_map[axis] = self.storage.save_induced_schema(axis, schema_doc)
+
+        return {
+            "topic": induced_map.get("topic"),
+            "task": induced_map.get("task"),
+            "files_processed": len(file_entries),
+            "memory_items_processed": len(memory_entries),
+            "clauses_updated": clauses_updated,
+        }
+
     def rerun_clauses(self, only_uncertain: bool = True, override: dict | None = None) -> dict:
         """Re-evaluate clauses from stored analyses & memory_items without re-running OCR or touching reviews."""
         rule_overrides = self.storage.list_rule_overrides(enabled_only=True)
         existing_phashes = self.storage.list_all_image_phashes()
+        induced_schemas = self.storage.list_induced_schemas()
 
         if only_uncertain:
             candidates = self.storage.list_uncertain_targets_for_rerun()
@@ -275,6 +459,8 @@ class Worker:
                     analysis,
                     rule_overrides=rule_overrides,
                     existing_phashes=existing_phashes,
+                    induced_topic_schema=induced_schemas.get("topic"),
+                    induced_task_schema=induced_schemas.get("task"),
                 )
                 stored = self.storage.upsert_item_clauses("file", target_id, new_clauses)
                 rerun_files += 1
@@ -287,6 +473,8 @@ class Worker:
                     mem_item,
                     parent_file_record=parent_file,
                     rule_overrides=rule_overrides,
+                    induced_topic_schema=induced_schemas.get("topic"),
+                    induced_task_schema=induced_schemas.get("task"),
                 )
                 stored = self.storage.upsert_item_clauses("memory_item", target_id, new_clauses)
                 rerun_memory_items += 1
@@ -336,12 +524,19 @@ class Worker:
             connection.execute("""UPDATE jobs SET state='completed', lease_until=0, lease_token=NULL,
                 error_code=NULL, updated_at=? WHERE file_id=?""", (time.time(), job["file_id"]))
         self._postprocess_workbench(job["file_id"], result)
+        self._needs_schema_induction = True
         return True
 
     def run(self):
         while not self.stop.is_set():
             try:
                 if not self.run_once():
+                    if self._needs_schema_induction:
+                        self._needs_schema_induction = False
+                        try:
+                            self.induce_classification_schemas()
+                        except Exception:
+                            logger.exception("Automatic 3-pass schema induction failed")
                     self.stop.wait(.5)
             except Exception:
                 logger.exception("Content worker failed; durable lease will be retried")

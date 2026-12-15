@@ -1791,3 +1791,61 @@ progress {
     animation: none !important;
   }
 }
+.classification-overview-section {
+  display: grid;
+  gap: 10px;
+}
+.classification-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.classification-status-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface);
+  display: grid;
+  gap: 6px;
+}
+.classification-status-card.status-classified {
+  border-color: var(--green);
+}
+.classification-schema-line {
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.classification-field-label {
+  color: var(--muted);
+}
+.classification-schema-value {
+  color: var(--green);
+}
+.induced-passes-panel {
+  padding: 14px;
+  margin-bottom: 14px;
+}
+.induced-passes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+.pass-axis-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--surface);
+  display: grid;
+  gap: 8px;
+}
+.pass-steps-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+
