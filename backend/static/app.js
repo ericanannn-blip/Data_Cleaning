@@ -62,7 +62,11 @@ const state = {
   overrides: [],
   overridesRequest: 0,
   inducedSchemas: { topic: null, task: null },
-  exportRequest: 0
+  exportRequest: 0,
+  corpusCounts: null,
+  newFileIds: /* @__PURE__ */ new Set(),
+  flow: { files: null, memories: null, pending: null, reviewed: null },
+  nextStep: null
 };
 const formatBytes = (bytes) => bytes < 1024 ? `${bytes} B` : bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 const formatDate = (value) => new Date(value).toLocaleString(void 0, {
@@ -138,6 +142,100 @@ function runViewTransition(updateFn) {
   updateFn();
   return null;
 }
+function motionOK() {
+  return isRealDom() && !prefersReducedMotion() && typeof requestAnimationFrame === "function";
+}
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function animateCount(node, value) {
+  if (!node) return;
+  if (node._countRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(node._countRaf);
+    node._countRaf = null;
+  }
+  const target = typeof value === "number"
+    ? value
+    : (typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN);
+  if (!Number.isFinite(target) || !motionOK()) {
+    node.textContent = String(value);
+    if (node.dataset) {
+      if (Number.isFinite(target)) node.dataset.value = String(target);
+      else delete node.dataset.value;
+    }
+    return;
+  }
+  const prevRaw = Number(node.dataset?.value);
+  const from = Number.isFinite(prevRaw) ? prevRaw : 0;
+  if (node.dataset) node.dataset.value = String(target);
+  if (from === target) {
+    node.textContent = String(target);
+    return;
+  }
+  const duration = 600;
+  const start = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  const step = (now) => {
+    const elapsed = Math.max(0, (now || Date.now()) - start);
+    const t = Math.min(1, elapsed / duration);
+    const eased = 1 - (1 - t) ** 3;
+    if (t < 1) {
+      node.textContent = String(Math.round(from + (target - from) * eased));
+      node._countRaf = requestAnimationFrame(step);
+    } else {
+      node._countRaf = null;
+      node.textContent = String(target);
+    }
+  };
+  node._countRaf = requestAnimationFrame(step);
+}
+function bump(node) {
+  if (!node || !motionOK()) return;
+  if (node._bumpTimer) clearTimeout(node._bumpTimer);
+  node.classList.remove("is-bumped");
+  void node.offsetWidth;
+  node.classList.add("is-bumped");
+  node._bumpTimer = setTimeout(() => {
+    node._bumpTimer = null;
+    node.classList.remove("is-bumped");
+  }, 400);
+}
+function setCountText(node, value) {
+  if (!node) return;
+  const next = String(value);
+  const changed = node.textContent !== "" && node.textContent !== next;
+  node.textContent = next;
+  if (changed) bump(node);
+}
+const enteringTimers = /* @__PURE__ */ new WeakMap();
+function markEntering(id) {
+  if (!motionOK()) return;
+  const node = typeof id === "string" ? $(id) : id;
+  if (!node) return;
+  const prev = enteringTimers.get(node);
+  if (prev) clearTimeout(prev);
+  node.classList.remove("is-entering");
+  void node.offsetWidth;
+  node.classList.add("is-entering");
+  enteringTimers.set(node, setTimeout(() => {
+    enteringTimers.delete(node);
+    node.classList.remove("is-entering");
+  }, 700));
+}
+let dropReceivedTimer = null;
+function pulseDropZone() {
+  if (!motionOK()) return;
+  const zone = $("drop-zone");
+  if (!zone) return;
+  if (dropReceivedTimer) clearTimeout(dropReceivedTimer);
+  zone.classList.remove("is-received");
+  void zone.offsetWidth;
+  zone.classList.add("is-received");
+  dropReceivedTimer = setTimeout(() => {
+    dropReceivedTimer = null;
+    zone.classList.remove("is-received");
+  }, 600);
+}
+let newFileFlashTimer = null;
 const abortSlots = /* @__PURE__ */ new Map();
 function nextAbortSignal(slot) {
   if (typeof AbortController !== "function") return void 0;
@@ -303,6 +401,10 @@ function addFiles(files, directory = false) {
   const ignored = files.length - incoming.length;
   uploadMessage(directory ? `目录中加入 ${incoming.length} 个 .dat 文件，跳过 ${ignored} 个其他文件。其他格式可用“选择文件”单独添加。` : "");
   renderQueue();
+  if (incoming.length) {
+    pulseDropZone();
+    markEntering("selected-files");
+  }
 }
 async function importMapping(file) {
   if (file.size > 4 * 1024 * 1024) throw new Error("原名映射超过 4 MiB，请检查选中的文件。");
@@ -571,13 +673,37 @@ async function upload() {
   }
   if (saved.size) {
     state.corpusCounts = null;
+    const previousIds = new Set(state.records.map((f) => f.id));
     await loadRecords();
+    const addedIds = state.records.map((f) => f.id).filter((id) => !previousIds.has(id));
+    if (addedIds.length) {
+      state.newFileIds = new Set(addedIds);
+      const body = $("results-body");
+      if (body) {
+        for (const row of body.children) {
+          if (row.dataset?.fileId && state.newFileIds.has(row.dataset.fileId)) row.classList.add("is-new");
+        }
+      }
+      if (newFileFlashTimer) clearTimeout(newFileFlashTimer);
+      newFileFlashTimer = setTimeout(() => {
+        newFileFlashTimer = null;
+        state.newFileIds.clear();
+        const rowsBody = $("results-body");
+        if (rowsBody) {
+          for (const row of rowsBody.children) row.classList.remove("is-new");
+        }
+      }, 2400);
+    }
     if (state.workspace === "structure") await loadSchemaGroups();
     if (state.workspace === "taxonomy") await loadTaxonomyFiles();
     if (state.workspace === "memories") await loadMemories();
     if (state.workspace === "review") await loadReviewQueue();
     if (state.workspace === "export") await loadExportWorkspace();
-    if (isWorkbenchEnabled()) refreshReviewBadge();
+    if (isWorkbenchEnabled()) {
+      refreshReviewBadge();
+      await refreshFlowCounts();
+    }
+    bump($("tab-count-files"));
   }
 }
 function isWorkbenchEnabled() {
@@ -726,6 +852,7 @@ function renderRecords() {
     const row = element("tr");
     row.dataset.fileId = file.id;
     if (file.id === state.selectedFileId) row.classList.add("is-selected");
+    if (state.newFileIds.has(file.id)) row.classList.add("is-new");
     const name = element("td", "filename");
     const label = element("span", "filename-text", file.original_name);
     label.title = file.original_name;
@@ -784,7 +911,7 @@ function renderRecords() {
   $("load-more").classList.toggle("hidden", state.records.length >= state.total);
   renderCorpusTelemetry();
 }
-async function loadRecords(append = false) {
+async function loadRecords(append = false, { entering = true } = {}) {
   const token = ++state.recordsRequest, filter = fileFilter(), serverFilters = supportsServerFileFilters();
   const filterKey = serverFilters ? JSON.stringify(filter) : "local";
   append = append && state.recordsFilter === filterKey;
@@ -805,11 +932,16 @@ async function loadRecords(append = false) {
     state.records = append ? [...state.records, ...data.files] : data.files;
     state.recordsFilter = filterKey;
     state.total = data.total;
-    $("record-count").textContent = data.total;
+    setCountText($("record-count"), data.total);
+    if (!filter.query && filter.type === "all" && filter.topic === "all") {
+      state.flow.files = Number(data.total) || 0;
+    }
     for (const type of new Set(state.records.map((file) => file.detected_type))) {
       ensureTypeFilterOption(type);
     }
     renderRecords();
+    if (!append && entering && state.records.length) markEntering("table-wrapper");
+    updateFlowState();
   } catch (error) {
     if (isAbortError(error) || token !== state.recordsRequest) return;
     $("list-error").textContent = `${error.message} 点击“刷新”重试。`;
@@ -836,7 +968,7 @@ function scheduleRecordSearch() {
   if (!supportsServerFileFilters()) { renderRecords(); return; }
   ++state.recordsRequest;
   $("load-more").disabled = true;
-  searchTimer = setTimeout(() => loadRecords(), 220);
+  searchTimer = setTimeout(() => loadRecords(false, { entering: false }), 220);
 }
 function applyRecordTypeFilter() {
   clearTimeout(searchTimer);
@@ -1606,6 +1738,7 @@ function renderClauseSummaryList(clauses = [], { onOpenReview = null } = {}) {
     const card = element("div", "clause-card");
     const header = element("div", "clause-header");
     const certainty = clause.certainty || "uncertain";
+    if (card.dataset) card.dataset.certainty = certainty;
     const effStatus = clause.effective_status || certainty;
     if (["uncertain", "conflicting", "unsupported"].includes(certainty) && !clause.active_review) pendingCount++;
     header.append(
@@ -1630,7 +1763,7 @@ function renderClauseSummaryList(clauses = [], { onOpenReview = null } = {}) {
   return section;
 }
 function originalPreview(path, file, isCurrent) {
-  const button = element("button", "button button-secondary", "预览原件");
+  const button = element("button", "button button-primary", "预览原件");
   button.id = "toggle-original-preview";
   button.type = "button";
   button.setAttribute("aria-controls", "original-preview");
@@ -1787,6 +1920,48 @@ function renderFileAnalysis(container, file, reading) {
   advanced.append(element("summary", "", "高级：元数据与原始 JSON"), element("pre", "schema-json", JSON.stringify({ file, analysis: analysis || null }, null, 2)));
   container.append(advanced);
 }
+function openDetailDialogWithMorph(trigger, fallbackTitle, loadingNode) {
+  const dialog = $("detail-dialog");
+  const titleEl = $("detail-title");
+  const bodyEl = $("detail-body");
+  const row = trigger && typeof trigger.closest === "function" ? trigger.closest("tr") : null;
+  const sourceEl = row && typeof row.querySelector === "function" ? row.querySelector(".filename-text") : null;
+  const knownName = sourceEl?.textContent?.trim() || fallbackTitle;
+  const canMorph = Boolean(
+    motionOK() &&
+    typeof document.startViewTransition === "function" &&
+    document.visibilityState !== "hidden" &&
+    !dialog.open &&
+    sourceEl
+  );
+  if (!canMorph) {
+    titleEl.textContent = fallbackTitle;
+    bodyEl.replaceChildren(loadingNode);
+    if (!dialog.open) dialog.showModal();
+    return null;
+  }
+  sourceEl.classList.add("vt-source");
+  if (typeof document !== "undefined" && document.documentElement?.dataset) {
+    delete document.documentElement.dataset.vtDir;
+  }
+  const transition = runViewTransition(() => {
+    sourceEl.classList.remove("vt-source");
+    titleEl.textContent = knownName;
+    titleEl.classList.add("vt-target");
+    bodyEl.replaceChildren(loadingNode);
+    if (!dialog.open) dialog.showModal();
+  });
+  if (transition) {
+    transition.finished?.finally?.(() => {
+      sourceEl.classList.remove("vt-source");
+      titleEl.classList.remove("vt-target");
+    });
+    return transition.updateCallbackDone?.catch?.(() => {}) || null;
+  }
+  sourceEl.classList.remove("vt-source");
+  titleEl.classList.remove("vt-target");
+  return null;
+}
 async function showDetails(id, trigger = document.activeElement) {
   state.disposeDetailPreview?.();
   state.disposeDetailPreview = null;
@@ -1795,9 +1970,8 @@ async function showDetails(id, trigger = document.activeElement) {
   state.selectedFileId = id;
   syncSelectedFileRows();
   state.detailReturnFocus = trigger;
-  $("detail-title").textContent = "文件详情";
-  $("detail-body").replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取…"));
-  if (!$("detail-dialog").open) $("detail-dialog").showModal();
+  const morphReady = openDetailDialogWithMorph(trigger, "文件详情", isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取…"));
+  if (morphReady) await morphReady;
   const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
   const path = `/files/${encodeURIComponent(id)}`;
   try {
@@ -1830,9 +2004,11 @@ async function showDetails(id, trigger = document.activeElement) {
       });
       actions.append(jumpMem);
     }
+    const downloads = element("div", "detail-downloads");
     for (const [label, suffix, fallback] of [["下载原件", "/download", file.original_name], ["按格式下载", "/download?name=detected", file.original_name], ["下载 Schema", "/schemas?download=1", `${id}.schema.json`]]) {
-      actions.append(downloadLink(label, path + suffix, fallback, feedback));
+      downloads.append(downloadLink(label, path + suffix, fallback, feedback));
     }
+    actions.append(downloads);
     const classificationPanel = element("div");
     const clausesPanel = element("div");
     const analysisPanel = element("div");
@@ -1904,17 +2080,94 @@ async function showDetails(id, trigger = document.activeElement) {
     if (token === state.detailToken && $("detail-dialog").open) $("detail-body").replaceChildren(element("p", "dialog-message", error.message));
   }
 }
-const workspaceModes = ["files", "memories", "review", "structure", "taxonomy", "export"];
+const workspaceModes = ["files", "memories", "review", "export", "structure", "taxonomy"];
 const legacyWorkspaceModes = ["files", "structure", "taxonomy"];
 const workspacePreferenceKey = "dat-lab-workspace-v1";
 function visibleWorkspaceModes() {
   return isWorkbenchEnabled() ? workspaceModes : legacyWorkspaceModes;
+}
+function updateFlowState() {
+  const wb = isWorkbenchEnabled();
+  const { files, memories, pending } = state.flow;
+  const filesCountEl = $("tab-count-files");
+  const memoriesCountEl = $("tab-count-memories");
+  const exportCountEl = $("tab-count-export");
+  if (filesCountEl) animateCount(filesCountEl, files != null ? files : "—");
+  if (memoriesCountEl) animateCount(memoriesCountEl, memories != null ? memories : "—");
+  if (exportCountEl) {
+    exportCountEl.textContent = wb
+      ? (pending === 0 && files > 0 ? "就绪" : pending > 0 ? "待审" : "—")
+      : "—";
+  }
+  const tabFiles = $("tab-files");
+  const tabMemories = $("tab-memories");
+  const tabReview = $("tab-review");
+  const tabExport = $("tab-export");
+  if (tabFiles?.dataset) tabFiles.dataset.flow = files > 0 ? "done" : "todo";
+  if (tabMemories?.dataset) {
+    tabMemories.dataset.flow = (memories > 0 || (files > 0 && memories === 0)) ? "done" : "todo";
+  }
+  if (tabReview?.dataset) {
+    tabReview.dataset.flow = pending > 0 ? "attention" : (pending === 0 && files > 0) ? "done" : "todo";
+  }
+  if (tabExport?.dataset) {
+    tabExport.dataset.flow = (pending === 0 && files > 0) ? "ready" : "todo";
+  }
+  let nextStep = null;
+  if (state.limits?.authentication_required && !state.apiToken) {
+    nextStep = { kind: "auth", plainText: "输入访问令牌后即可查看与上传", actionLabel: "输入访问令牌" };
+  } else if (files === 0) {
+    nextStep = { kind: "upload", plainText: "还没有文件。拖入任意位置或选择文件开始收录", actionLabel: "上传文件" };
+  } else if (wb && pending > 0) {
+    if (state.workspace !== "review") {
+      nextStep = { kind: "review", plainText: `${pending} 条条款等待人工裁决`, actionLabel: "开始审核", pending };
+    }
+  } else if (wb && pending === 0 && files > 0) {
+    if (state.workspace !== "export") {
+      nextStep = { kind: "export", plainText: "全部条款已裁决，可以生成定稿", actionLabel: "前往导出" };
+    }
+  }
+  state.nextStep = nextStep;
+  const strip = $("next-step");
+  const stripText = $("next-step-text");
+  const stripAction = $("next-step-action");
+  if (!strip) return;
+  if (!nextStep) {
+    strip.classList.add("hidden");
+    if (strip.dataset) strip.dataset.kind = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  if (strip.dataset) strip.dataset.kind = nextStep.kind;
+  if (stripText) {
+    if (nextStep.kind === "review") {
+      stripText.replaceChildren(
+        element("strong", "tabular-num", String(nextStep.pending)),
+        textNode(" 条条款等待人工裁决")
+      );
+    } else {
+      stripText.textContent = nextStep.plainText;
+    }
+  }
+  if (stripAction) stripAction.textContent = nextStep.actionLabel;
+}
+async function refreshFlowCounts() {
+  if (!isWorkbenchEnabled()) return;
+  try {
+    const data = await api("/memories?limit=1&offset=0");
+    if (data && data.total != null) {
+      state.flow.memories = Number(data.total) || 0;
+      updateFlowState();
+    }
+  } catch {
+  }
 }
 function applyWorkbenchCapabilities() {
   const enabled = isWorkbenchEnabled();
   for (const id of ["tab-memories", "tab-review", "tab-export", "rule-overrides-section", "induce-schema-button"]) {
     $(id)?.classList.toggle("hidden", !enabled);
   }
+  updateFlowState();
 }
 function rememberedWorkspace() {
   try {
@@ -1941,8 +2194,27 @@ async function switchWorkspace(mode, { load = true, focus = false } = {}) {
       panel.hidden = !selected;
     }
   };
-  if (state.initialized && previousWorkspace !== mode) runViewTransition(applyDom);
-  else applyDom();
+  if (state.initialized && previousWorkspace !== mode) {
+    const visible = visibleWorkspaceModes();
+    const oldIdx = visible.indexOf(previousWorkspace);
+    const newIdx = visible.indexOf(mode);
+    if (typeof document !== "undefined" && document.documentElement?.dataset) {
+      document.documentElement.dataset.vtDir = newIdx >= oldIdx ? "forward" : "back";
+    }
+    const transition = runViewTransition(applyDom);
+    if (transition) {
+      transition.finished?.finally?.(() => {
+        if (typeof document !== "undefined" && document.documentElement?.dataset) {
+          delete document.documentElement.dataset.vtDir;
+        }
+      });
+    } else if (typeof document !== "undefined" && document.documentElement?.dataset) {
+      delete document.documentElement.dataset.vtDir;
+    }
+  } else {
+    applyDom();
+  }
+  updateFlowState();
   try {
     localStorage.setItem(workspacePreferenceKey, mode);
   } catch {
@@ -2013,6 +2285,7 @@ async function loadSchemaGroups() {
     const previous = state.schemaGroup;
     const selected = state.schemaGroups.find((group) => previous && groupKey(group) === groupKey(previous)) || state.schemaGroups[0];
     renderSchemaGroups();
+    if (state.schemaGroups.length) markEntering("schema-group-list");
     if (selected) await selectSchemaGroup(selected);
     else {
       state.schemaGroup = null;
@@ -2412,6 +2685,7 @@ async function loadTaxonomy() {
       $("taxonomy-version").textContent = ver;
       populateOverrideCodes();
       renderTaxonomy();
+      if ($("taxonomy-cards")?.children?.length) markEntering("taxonomy-cards");
     } else {
       const data = await api("/taxonomy", signal ? { signal } : void 0);
       if (token !== state.taxonomyRequest || state.workspace !== "taxonomy") return;
@@ -2419,6 +2693,7 @@ async function loadTaxonomy() {
       state.taxonomySearchCache = null;
       $("taxonomy-version").textContent = `v${data.reference?.version || "未声明"}`;
       renderTaxonomy();
+      if ($("taxonomy-cards")?.children?.length) markEntering("taxonomy-cards");
     }
   } catch (error) {
     if (isAbortError(error)) return;
@@ -2513,6 +2788,17 @@ async function inspectTaxonomyFile(id) {
     if (token === state.taxonomyDetailRequest && state.workspace === "taxonomy") $("taxonomy-file-status").replaceChildren(element("p", "workspace-status", `读取失败：${error.message} 再次选择文件可重试。`));
   }
 }
+function updateMemoriesFilterMoreCount() {
+  const badgeEl = $("memories-filter-more-count");
+  if (!badgeEl) return;
+  const fmt = $("memories-format")?.value || "all";
+  const parent = state.memoriesParentId || ($("memories-parent-filter")?.value || "all");
+  let active = 0;
+  if (fmt && fmt !== "all") active += 1;
+  if (parent && parent !== "all") active += 1;
+  badgeEl.textContent = String(active);
+  badgeEl.classList.toggle("hidden", active === 0);
+}
 async function openMemoriesForFile(fileId, fileName = "") {
   state.memoriesParentId = fileId || "";
   state.memoriesParentName = fileName || "";
@@ -2524,7 +2810,10 @@ async function openMemoriesForFile(fileId, fileName = "") {
       select.append(opt);
     }
     select.value = fileId;
+    const more = $("memories-filter-more");
+    if (more) more.open = true;
   }
+  updateMemoriesFilterMoreCount();
   await switchWorkspace("memories");
 }
 function renderMemories() {
@@ -2532,6 +2821,7 @@ function renderMemories() {
   const hasParent = !!state.memoriesParentId;
   $("memories-parent-banner").classList.toggle("hidden", !hasParent);
   if (hasParent) $("memories-parent-label").textContent = `正在按来源文件筛选：${state.memoriesParentName || state.memoriesParentId}`;
+  updateMemoriesFilterMoreCount();
   const rows = [];
   for (const item of state.memories) {
     const row = element("tr");
@@ -2576,7 +2866,7 @@ function renderMemories() {
   $("memories-showing").textContent = `已显示 ${state.memories.length} / ${state.memoriesTotal} 条记忆`;
   $("memories-more").classList.toggle("hidden", state.memories.length >= state.memoriesTotal);
 }
-async function loadMemories(append = false) {
+async function loadMemories(append = false, { entering = true } = {}) {
   const token = ++state.memoriesRequest;
   const signal = nextAbortSignal("memories");
   $("refresh-memories").disabled = true;
@@ -2603,7 +2893,10 @@ async function loadMemories(append = false) {
     const incoming = Array.isArray(data.items) ? data.items : [];
     state.memories = append ? [...state.memories, ...incoming] : incoming;
     state.memoriesTotal = data.total ?? state.memories.length;
-    $("memories-count").textContent = state.memoriesTotal;
+    setCountText($("memories-count"), state.memoriesTotal);
+    if (!q && (!fmt || fmt === "all") && !parentId && (!rev || rev === "all")) {
+      state.flow.memories = Number(state.memoriesTotal) || 0;
+    }
     const parentSelect = $("memories-parent-filter");
     for (const item of state.memories) {
       if (item.parent_file_id && !Array.from(parentSelect.options || []).some((opt) => opt.value === item.parent_file_id)) {
@@ -2613,6 +2906,8 @@ async function loadMemories(append = false) {
       }
     }
     renderMemories();
+    if (!append && entering && state.memories.length) markEntering("memories-table-wrapper");
+    updateFlowState();
   } catch (error) {
     if (isAbortError(error) || token !== state.memoriesRequest) return;
     if (!state.memories.length) {
@@ -2636,9 +2931,8 @@ async function showMemoryDetail(itemId, trigger = document.activeElement) {
   state.selectedMemoryId = itemId;
   syncSelectedMemoryRows();
   state.detailReturnFocus = trigger;
-  $("detail-title").textContent = "记忆条目详情";
-  $("detail-body").replaceChildren(isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取记忆条目…"));
-  if (!$("detail-dialog").open) $("detail-dialog").showModal();
+  const morphReady = openDetailDialogWithMorph(trigger, "记忆条目详情", isRealDom() ? buildSkeletonCard(5) : element("p", "dialog-message", "正在读取记忆条目…"));
+  if (morphReady) await morphReady;
   const isCurrent = () => token === state.detailToken && $("detail-dialog").open;
   try {
     const encoded = encodeURIComponent(itemId);
@@ -2710,16 +3004,79 @@ async function showMemoryDetail(itemId, trigger = document.activeElement) {
 function updateReviewPendingBadge(count) {
   const badgeNode = $("review-pending-badge");
   const numeric = Number(count) || 0;
-  badgeNode.textContent = String(numeric);
+  setCountText(badgeNode, numeric);
   badgeNode.classList.toggle("hidden", numeric <= 0);
+  state.flow.pending = numeric;
+  updateFlowState();
 }
 async function refreshReviewBadge() {
   if (!isWorkbenchEnabled()) return;
   try {
     const data = await api("/reviews/queue?limit=1&offset=0&status=pending");
+    if (data.summary?.reviewed != null) state.flow.reviewed = Number(data.summary.reviewed) || 0;
     updateReviewPendingBadge(data.summary?.pending ?? data.total ?? 0);
   } catch {
   }
+}
+function updateReviewProgress(summary) {
+  const meter = $("review-progress");
+  const label = $("review-progress-label");
+  if (!meter || !label) return;
+  const pending = Number(summary?.pending ?? 0) || 0;
+  const reviewed = Number(summary?.reviewed ?? 0) || 0;
+  const total = pending + reviewed;
+  if (total <= 0) {
+    meter.classList.add("hidden");
+    label.textContent = "";
+    return;
+  }
+  const ratio = Math.max(0, Math.min(1, reviewed / total));
+  meter.classList.remove("hidden");
+  if (meter.style) meter.style.setProperty?.("--progress", String(ratio));
+  meter.setAttribute("aria-label", `审核进度：已裁决 ${reviewed} / ${total}`);
+  const finalText = `已裁决 ${reviewed} / ${total}`;
+  if (label._countRaf && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(label._countRaf);
+    label._countRaf = null;
+  }
+  if (!motionOK()) {
+    label.textContent = finalText;
+    if (label.dataset) label.dataset.value = String(reviewed);
+    return;
+  }
+  const prevRaw = Number(label.dataset?.value);
+  const from = Number.isFinite(prevRaw) ? prevRaw : 0;
+  if (label.dataset) label.dataset.value = String(reviewed);
+  if (from === reviewed) {
+    label.textContent = finalText;
+    return;
+  }
+  const duration = 600;
+  const start = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+  const step = (now) => {
+    const elapsed = Math.max(0, (now || Date.now()) - start);
+    const t = Math.min(1, elapsed / duration);
+    const eased = 1 - (1 - t) ** 3;
+    if (t < 1) {
+      label.textContent = `已裁决 ${Math.round(from + (reviewed - from) * eased)} / ${total}`;
+      label._countRaf = requestAnimationFrame(step);
+    } else {
+      label._countRaf = null;
+      label.textContent = finalText;
+    }
+  };
+  label._countRaf = requestAnimationFrame(step);
+}
+function updateReviewFilterMoreCount() {
+  const badgeEl = $("review-filter-more-count");
+  if (!badgeEl) return;
+  const certainty = $("review-certainty-filter")?.value || "all";
+  const target = $("review-target-filter")?.value || "all";
+  let active = 0;
+  if (certainty && certainty !== "all") active += 1;
+  if (target && target !== "all") active += 1;
+  badgeEl.textContent = String(active);
+  badgeEl.classList.toggle("hidden", active === 0);
 }
 function groupReviewTargets(items) {
   const map = new Map();
@@ -2794,7 +3151,7 @@ function codeChoicesForAxis(axis) {
   }
   return [];
 }
-async function submitClauseDecision(payload) {
+async function submitClauseDecision(payload, card = null) {
   notice("review-feedback", "正在提交人工裁决…");
   try {
     const res = await api("/reviews/decision", {
@@ -2805,6 +3162,10 @@ async function submitClauseDecision(payload) {
     const rerunCount = res?.rerun?.updated_targets ?? res?.rerun_result?.updated ?? res?.learn_rule_result?.rerun_updated;
     const extra = payload.learn_rule ? ` 已沉淀规则补丁“${payload.learn_rule.term}”${rerunCount != null ? `并定向重跑 ${rerunCount} 项` : ""}。` : "";
     notice("review-feedback", `裁决已保存（${payload.clause_key} → ${payload.decision}）。${extra}`);
+    if (card && motionOK()) {
+      if (card.dataset) card.dataset.decided = payload.decision;
+      await delay(380);
+    }
     await loadReviewQueue();
     if (payload.learn_rule && state.overrides.length) loadRuleOverrides();
   } catch (error) {
@@ -2852,6 +3213,7 @@ async function submitBatchReview() {
 function buildReviewClauseCard(clause) {
   const card = element("article", "clause-card");
   const certainty = clause.certainty || "uncertain";
+  if (card.dataset) card.dataset.certainty = certainty;
   const header = element("div", "clause-header");
   header.append(
     element("strong", "mono", clause.clause_key),
@@ -2935,6 +3297,10 @@ function buildReviewClauseCard(clause) {
   learnRow.append(learnAxis, learnStrength, learnTerm);
   learnPanel.append(learnCheckLabel, learnRow);
 
+  const more = element("details", "clause-more");
+  if (certainty === "conflicting") more.open = true;
+  more.append(element("summary", "", "改判值、备注与规则沉淀"), overrideForm, learnPanel);
+
   const buildLearnRule = (chosenCode) => {
     if (!learnCheck.checked) return null;
     const term = learnTerm.value.trim();
@@ -2955,12 +3321,14 @@ function buildReviewClauseCard(clause) {
     reviewer_note: noteInput.value.trim() || null,
     batch_group_key: clause.batch_group_key || null,
     learn_rule: buildLearnRule(typeof clause.value === "string" ? clause.value : clause.value?.code)
-  }));
+  }, card));
   const overrideBtn = element("button", "button button-secondary", "改判");
   overrideBtn.type = "button";
   overrideBtn.addEventListener("click", () => {
     const parsed = parseOverrideValue(valueInput.value || valueSelect.value);
     if (parsed == null) {
+      more.open = true;
+      valueSelect.focus?.();
       notice("review-feedback", "改判前请先选择或输入目标值。", true);
       return;
     }
@@ -2973,7 +3341,7 @@ function buildReviewClauseCard(clause) {
       reviewer_note: noteInput.value.trim() || null,
       batch_group_key: clause.batch_group_key || null,
       learn_rule: buildLearnRule(parsed)
-    });
+    }, card);
   });
   const unclassBtn = element("button", "text-button", "无法分类");
   unclassBtn.type = "button";
@@ -2986,9 +3354,9 @@ function buildReviewClauseCard(clause) {
     reviewer_note: noteInput.value.trim() || null,
     batch_group_key: clause.batch_group_key || null,
     learn_rule: null
-  }));
+  }, card));
   actions.append(approveBtn, overrideBtn, unclassBtn);
-  card.append(overrideForm, learnPanel, actions);
+  card.append(actions, more);
 
   if (Array.isArray(clause.review_history) && clause.review_history.length) {
     const hist = element("details", "schema-details");
@@ -3083,7 +3451,7 @@ async function selectReviewTarget(index) {
     if (isCurrent()) previewBody.replaceChildren(element("p", "workspace-status", `预览加载失败：${error.message}`));
   }
 }
-function renderReviewTargets() {
+function renderReviewTargets({ entering = false } = {}) {
   const targets = state.reviewTargets || [];
   $("review-empty").classList.toggle("hidden", targets.length > 0);
   $("review-workbench").classList.toggle("hidden", targets.length === 0);
@@ -3102,16 +3470,18 @@ function renderReviewTargets() {
   });
   replaceBatch(strip, chips);
   if (targets.length) {
+    if (entering) markEntering("review-targets-strip");
     selectReviewTarget(Math.min(state.reviewSelectedIndex, targets.length - 1));
   } else {
     state.disposeReviewPreview?.();
     state.disposeReviewPreview = null;
   }
 }
-async function loadReviewQueue() {
+async function loadReviewQueue({ entering = true } = {}) {
   const token = ++state.reviewRequest;
   const signal = nextAbortSignal("review");
   $("refresh-review").disabled = true;
+  updateReviewFilterMoreCount();
   try {
     if (isWorkbenchEnabled()) await loadInducedSchemas();
     if (token !== state.reviewRequest) return;
@@ -3132,12 +3502,16 @@ async function loadReviewQueue() {
     state.reviewSummary = data.summary || null;
     state.reviewTotal = data.total ?? state.reviewItems.length;
     state.reviewTargets = groupReviewTargets(state.reviewItems);
-    $("review-total-count").textContent = state.reviewTotal;
+    setCountText($("review-total-count"), state.reviewTotal);
+    if (data.summary?.reviewed != null) state.flow.reviewed = Number(data.summary.reviewed) || 0;
+    updateReviewProgress(data.summary);
     if (status === "pending" || data.summary?.pending != null) {
       updateReviewPendingBadge(data.summary?.pending ?? state.reviewTotal);
+    } else {
+      updateFlowState();
     }
     renderReviewGroups();
-    renderReviewTargets();
+    renderReviewTargets({ entering });
   } catch (error) {
     if (isAbortError(error)) return;
     if (token === state.reviewRequest) notice("review-feedback", `待审核队列加载失败：${error.message}`, true);
@@ -3168,7 +3542,7 @@ function populateOverrideCodes() {
 }
 function renderRuleOverrides() {
   const list = $("overrides-list");
-  $("overrides-count").textContent = String(state.overrides.length);
+  setCountText($("overrides-count"), state.overrides.length);
   if (!state.overrides.length) {
     list.replaceChildren(element("p", "workspace-status", "尚未添加本地规则补丁。"));
     return;
@@ -3281,23 +3655,56 @@ async function loadExportWorkspace() {
       api("/rules/overrides").catch(() => ({ overrides: [] }))
     ]);
     if (token !== state.exportRequest) return;
+    const filesCount = Number(filesData.total ?? 0) || 0;
+    const memCount = Number(memData.total ?? 0) || 0;
+    const pendingCount = Number(reviewData.summary?.pending ?? reviewData.total ?? 0) || 0;
     const overrides = Array.isArray(overrideData.overrides) ? overrideData.overrides : Array.isArray(overrideData.items) ? overrideData.items : [];
     const activeOverrides = overrides.filter((o) => o.enabled !== false && o.enabled !== 0).length;
     const stats = [
-      ["源文件总数", filesData.total ?? 0],
-      ["拆解记忆条目", memData.total ?? 0],
-      ["待审核条款", reviewData.summary?.pending ?? reviewData.total ?? 0],
-      ["启用规则补丁", activeOverrides]
+      ["源文件总数", filesCount, false],
+      ["拆解记忆条目", memCount, false],
+      ["待审核条款", pendingCount, pendingCount > 0],
+      ["启用规则补丁", activeOverrides, false]
     ];
     const grid = $("export-summary-cards");
     const cards = [];
-    for (const [label, value] of stats) {
+    const valueNodes = [];
+    for (const [label, value, attention] of stats) {
       const card = element("div", "data-surface export-stat-card");
-      card.append(element("span", "workspace-status", label), element("strong", "export-stat-value tabular-num", String(value)));
+      if (attention && card.dataset) card.dataset.tone = "attention";
+      const valNode = element("strong", "export-stat-value tabular-num", String(value));
+      card.append(element("span", "workspace-status", label), valNode);
       cards.push(card);
+      valueNodes.push([valNode, value]);
     }
     replaceBatch(grid, cards);
-    updateReviewPendingBadge(reviewData.summary?.pending ?? reviewData.total ?? 0);
+    for (const [valNode, value] of valueNodes) animateCount(valNode, value);
+    markEntering("export-summary-cards");
+    const readiness = $("export-readiness");
+    const readinessText = $("export-readiness-text");
+    const goReviewBtn = $("export-go-review");
+    if (readiness && readinessText) {
+      if (pendingCount > 0) {
+        readiness.classList.remove("hidden");
+        if (readiness.dataset) readiness.dataset.tone = "attention";
+        readinessText.textContent = `仍有 ${pendingCount} 条待审核条款尚未裁决，建议先完成审核再导出定稿。`;
+        goReviewBtn?.classList.remove("hidden");
+      } else if (filesCount > 0) {
+        readiness.classList.remove("hidden");
+        if (readiness.dataset) readiness.dataset.tone = "ok";
+        readinessText.textContent = "全部条款已裁决，可生成定稿。";
+        goReviewBtn?.classList.add("hidden");
+      } else {
+        readiness.classList.add("hidden");
+        if (readiness.dataset) readiness.dataset.tone = "";
+        readinessText.textContent = "";
+        goReviewBtn?.classList.add("hidden");
+      }
+    }
+    state.flow.files = filesCount;
+    state.flow.memories = memCount;
+    if (reviewData.summary?.reviewed != null) state.flow.reviewed = Number(reviewData.summary.reviewed) || 0;
+    updateReviewPendingBadge(pendingCount);
   } finally {
     if (token === state.exportRequest) $("refresh-export").disabled = false;
   }
@@ -3352,7 +3759,11 @@ function applyTheme(mode, persist = true) {
 }
 function cycleTheme() {
   const idx = themeOrder.indexOf(state.theme);
-  applyTheme(themeOrder[(idx + 1) % themeOrder.length], true);
+  const next = themeOrder[(idx + 1) % themeOrder.length];
+  if (typeof document !== "undefined" && document.documentElement?.dataset) {
+    delete document.documentElement.dataset.vtDir;
+  }
+  runViewTransition(() => applyTheme(next, true));
 }
 function initTheme() {
   let saved = "auto";
@@ -3409,6 +3820,21 @@ function refreshCurrentWorkspace() {
 }
 function collectCommandPaletteItems() {
   const items = [];
+  if (state.nextStep) {
+    const next = state.nextStep;
+    items.push({
+      group: "建议",
+      label: `下一步：${next.plainText}`,
+      meta: next.actionLabel,
+      keywords: `next step 建议 下一步 ${next.kind} ${next.plainText} ${next.actionLabel}`,
+      run: () => {
+        if (next.kind === "upload") openUploadDialog();
+        else if (next.kind === "review") switchWorkspace("review");
+        else if (next.kind === "export") switchWorkspace("export");
+        else if (next.kind === "auth") $("open-authentication")?.click();
+      }
+    });
+  }
   for (const mode of visibleWorkspaceModes()) {
     items.push({
       group: "工作区",
@@ -3754,17 +4180,25 @@ function wireReviewSplitResizer() {
 let memoriesSearchTimer;
 function scheduleMemoriesSearch() {
   clearTimeout(memoriesSearchTimer);
-  memoriesSearchTimer = setTimeout(() => loadMemories(false), 220);
+  memoriesSearchTimer = setTimeout(() => loadMemories(false, { entering: false }), 220);
 }
 let reviewSearchTimer;
 function scheduleReviewSearch() {
   clearTimeout(reviewSearchTimer);
-  reviewSearchTimer = setTimeout(() => loadReviewQueue(), 220);
+  reviewSearchTimer = setTimeout(() => loadReviewQueue({ entering: false }), 220);
 }
 
 wireWorkspaceTabs();
 initTheme();
 $("theme-toggle")?.addEventListener("click", cycleTheme);
+$("next-step-action")?.addEventListener("click", (event) => {
+  const kind = $("next-step")?.dataset?.kind || state.nextStep?.kind;
+  if (kind === "upload") openUploadDialog(event.currentTarget);
+  else if (kind === "review") switchWorkspace("review");
+  else if (kind === "export") switchWorkspace("export");
+  else if (kind === "auth") $("open-authentication")?.click();
+});
+$("export-go-review")?.addEventListener("click", () => switchWorkspace("review"));
 $("open-command-palette")?.addEventListener("click", (event) => openCommandPalette(event.currentTarget));
 $("command-palette-input")?.addEventListener("input", () => {
   commandPaletteState.activeIndex = 0;
@@ -3820,6 +4254,15 @@ document.addEventListener("keydown", (event) => {
     selectReviewTarget(state.reviewSelectedIndex + (event.key === "]" ? 1 : -1));
     return;
   }
+  if (event.key === "a" && state.workspace === "review" && state.reviewTargets.length) {
+    const firstCard = $("review-clauses-body")?.children?.[0];
+    const confirmBtn = firstCard?.querySelector?.(".clause-actions .button-primary");
+    if (confirmBtn && !confirmBtn.disabled) {
+      event.preventDefault();
+      confirmBtn.click();
+    }
+    return;
+  }
   if (event.key === "Enter") {
     const tag = String(event.target?.tagName || "").toUpperCase();
     if (["BUTTON", "A", "SUMMARY", "SELECT", "INPUT", "TEXTAREA"].includes(tag)) return;
@@ -3866,11 +4309,15 @@ $("taxonomy-files-more").addEventListener("click", () => loadTaxonomyFiles(true)
 $("refresh-memories").addEventListener("click", () => loadMemories(false));
 $("memories-more").addEventListener("click", () => loadMemories(true));
 $("memories-search").addEventListener("input", scheduleMemoriesSearch);
-$("memories-format").addEventListener("change", () => loadMemories(false));
+$("memories-format").addEventListener("change", () => {
+  updateMemoriesFilterMoreCount();
+  return loadMemories(false);
+});
 $("memories-parent-filter").addEventListener("change", () => {
   const val = $("memories-parent-filter").value;
   state.memoriesParentId = val === "all" ? "" : val;
   state.memoriesParentName = "";
+  updateMemoriesFilterMoreCount();
   loadMemories(false);
 });
 $("memories-review-filter").addEventListener("change", () => loadMemories(false));
@@ -3878,15 +4325,26 @@ $("clear-memories-parent").addEventListener("click", () => {
   state.memoriesParentId = "";
   state.memoriesParentName = "";
   $("memories-parent-filter").value = "all";
+  updateMemoriesFilterMoreCount();
   loadMemories(false);
 });
 $("induce-schema-button")?.addEventListener("click", () => triggerSchemaInduction("taxonomy-induce-feedback"));
-$("review-induce-schema")?.addEventListener("click", () => triggerSchemaInduction("review-feedback"));
-$("refresh-review").addEventListener("click", loadReviewQueue);
+$("review-induce-schema")?.addEventListener("click", () => {
+  const menu = $("review-more-menu");
+  if (menu) menu.open = false;
+  return triggerSchemaInduction("review-feedback");
+});
+$("refresh-review").addEventListener("click", () => loadReviewQueue());
 $("review-search").addEventListener("input", scheduleReviewSearch);
-$("review-status-filter").addEventListener("change", loadReviewQueue);
-$("review-certainty-filter").addEventListener("change", loadReviewQueue);
-$("review-target-filter").addEventListener("change", loadReviewQueue);
+$("review-status-filter").addEventListener("change", () => loadReviewQueue());
+$("review-certainty-filter").addEventListener("change", () => {
+  updateReviewFilterMoreCount();
+  return loadReviewQueue();
+});
+$("review-target-filter").addEventListener("change", () => {
+  updateReviewFilterMoreCount();
+  return loadReviewQueue();
+});
 $("clear-review-group").addEventListener("click", () => {
   state.reviewActiveGroup = null;
   loadReviewQueue();
@@ -4035,9 +4493,14 @@ async function applyApiToken() {
     await api("/files?limit=1", { headers: { Authorization: `Bearer ${token}` } });
     state.apiToken = token;
     renderQueue();
+    updateFlowState();
     uploadMessage("访问令牌已验证。可以查看或上传文件。");
     await Promise.all([loadRecords(), switchWorkspace(state.workspace)]);
-    if (isWorkbenchEnabled()) refreshReviewBadge();
+    if (isWorkbenchEnabled()) {
+      refreshReviewBadge();
+      if (state.flow.memories === null) refreshFlowCounts();
+    }
+    updateFlowState();
   } catch (error) {
     uploadMessage(error.message, true);
   } finally {
@@ -4088,8 +4551,11 @@ async function initialize() {
     $("showing-count").textContent = "等待验证";
     $("schema-groups-status").textContent = "验证访问令牌后可查看结构分组。";
     $("taxonomy-status").textContent = "验证访问令牌后可查看分类规则。";
+    updateFlowState();
     return;
   }
   await Promise.all([switchWorkspace(mode), loadRecords(), isWorkbenchEnabled() ? refreshReviewBadge() : Promise.resolve()]);
+  if (isWorkbenchEnabled() && state.flow.memories === null) await refreshFlowCounts();
+  updateFlowState();
 }
 initialize();

@@ -647,12 +647,12 @@ run('state.limits={memory_workbench:true,review_queue:true,dual_export:true,orig
 assert.equal(elements.get('tab-memories').classes.has('hidden'), false);
 assert.equal(elements.get('tab-review').classes.has('hidden'), false);
 assert.equal(elements.get('tab-export').classes.has('hidden'), false);
-// Roving focus across all 6 tabs when memory_workbench is enabled:
+// Roving focus across all 6 tabs when memory_workbench is enabled (flow-first order ends on tab-taxonomy):
 let wbPrevented = false;
 elements.get('tab-files').listeners.keydown[0]({ key: 'End', preventDefault() { wbPrevented = true; } });
 await new Promise(resolve => setImmediate(resolve));
 assert.equal(wbPrevented, true);
-assert.equal(elements.get('tab-export').focused, true);
+assert.equal(elements.get('tab-taxonomy').focused, true);
 
 // 1) All 9 rich preview kinds + safe evidence keyword highlighting (zero unsafe HTML / <script>)
 function findAllElements(root, predicate, acc = []) {
